@@ -4,17 +4,21 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:morphnext/morphnext.dart';
+// Internal counters, shown only in this lab.
+// ignore: implementation_imports
+import 'package:morphnext/src/fluid/fluid_field.dart'
+    show FluidFieldStore, FluidStats;
 
 import 'icon_catalog.dart';
 import 'studio.dart';
 
-/// Experimental lab: the universal distance-field morph on many icon pairs,
-/// with style presets and live performance counters.
-class SdfLabPage extends StatefulWidget {
-  const SdfLabPage({super.key});
+/// Lab: both morph engines on many icon pairs, with fluid style presets and
+/// live performance counters.
+class FluidLabPage extends StatefulWidget {
+  const FluidLabPage({super.key});
 
   @override
-  State<SdfLabPage> createState() => _SdfLabPageState();
+  State<FluidLabPage> createState() => _FluidLabPageState();
 }
 
 typedef _Pair = (String family, IconData from, IconData to);
@@ -50,20 +54,23 @@ const _curated = <_Pair>[
   ('Material', Icons.edit, Icons.check),
 ];
 
-enum _Engine { sdf, contour }
-
-class _SdfLabPageState extends State<SdfLabPage>
+class _FluidLabPageState extends State<FluidLabPage>
     with SingleTickerProviderStateMixin {
-  static const _styles = <String, MorphStyle>{
-    'base': MorphStyle.base,
-    'liquid': MorphStyle.liquid,
-    'soft': MorphStyle.soft,
-    'bouncy': MorphStyle.bouncy,
+  static const _styles = <String, FluidMorphEngine>{
+    'crisp': FluidMorphEngine.crisp,
+    'liquid': FluidMorphEngine.liquid,
+    'soft': FluidMorphEngine.soft,
+  };
+
+  static const _springs = <String, SpringDescription>{
+    'smooth': MorphSprings.smooth,
+    'snappy': MorphSprings.snappy,
+    'bouncy': MorphSprings.bouncy,
   };
 
   var _styleName = 'soft';
-  var _resolution = 256;
-  var _engine = _Engine.sdf;
+  var _fluid = true;
+  var _springName = 'snappy';
   var _auto = true;
   var _showTo = false;
   var _seed = 7;
@@ -90,7 +97,8 @@ class _SdfLabPageState extends State<SdfLabPage>
     _statsTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
       final warm = _warm;
       if (warm != null &&
-          SdfFieldCache.pending == 0 &&
+          FluidFieldStore.instance.pending == 0 &&
+          MorphCache.currentFields > 0 &&
           warm.elapsedMilliseconds > 300) {
         _warmMs = warm.elapsedMicroseconds / 1000;
         _warm = null;
@@ -247,38 +255,35 @@ class _SdfLabPageState extends State<SdfLabPage>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   Text(
-                    'SDF LAB',
+                    'FLUID LAB',
                     style: Theme.of(context).textTheme.headlineMedium,
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    'One distance-field algorithm for every pair. Tap a tile '
-                    'to toggle it, or let auto play flip everything at once.',
+                    'Pick an engine and a look. Tap a tile to toggle it, or '
+                    'let auto play flip everything at once.',
                     style: TextStyle(color: Studio.muted),
                   ),
                   const SizedBox(height: 16),
-                  _chips<_Engine>(
+                  _chips<bool>(
                     'ENGINE',
-                    {'sdf': _Engine.sdf, 'contour (now)': _Engine.contour},
-                    _engine,
-                    (v) => setState(() => _engine = v),
+                    {'contour': false, 'fluid': true},
+                    _fluid,
+                    (v) => setState(() => _fluid = v),
                   ),
                   const SizedBox(height: 8),
                   _chips<String>(
-                    'STYLE',
+                    'SPRING',
+                    {for (final name in _springs.keys) name: name},
+                    _springName,
+                    (v) => setState(() => _springName = v),
+                  ),
+                  const SizedBox(height: 8),
+                  _chips<String>(
+                    'FLUID LOOK',
                     {for (final name in _styles.keys) name: name},
                     _styleName,
                     (v) => setState(() => _styleName = v),
-                  ),
-                  const SizedBox(height: 8),
-                  _chips<int>(
-                    'FIELD',
-                    {'128': 128, '256': 256, '512': 512},
-                    _resolution,
-                    (v) => setState(() {
-                      _resolution = v;
-                      SdfStats.reset();
-                    }),
                   ),
                   const SizedBox(height: 8),
                   _chips<double>(
@@ -312,8 +317,8 @@ class _SdfLabPageState extends State<SdfLabPage>
                         key: const ValueKey('lab-rebuild'),
                         label: const Text('rebuild all fields'),
                         onPressed: () => setState(() {
-                          SdfFieldCache.clear();
-                          SdfStats.reset();
+                          MorphCache.clear();
+                          FluidStats.reset();
                           _generation++;
                           _warmMs = null;
                           _warm = Stopwatch()..start();
@@ -323,7 +328,7 @@ class _SdfLabPageState extends State<SdfLabPage>
                         key: const ValueKey('lab-reset'),
                         label: const Text('reset stats'),
                         onPressed: () => setState(() {
-                          SdfStats.reset();
+                          FluidStats.reset();
                           _intervals.clear();
                           _timings.clear();
                         }),
@@ -341,13 +346,13 @@ class _SdfLabPageState extends State<SdfLabPage>
                     ),
                     child: SelectableText(
                       'tiles ${_pairs.length} · cached fields '
-                      '${SdfFieldCache.length} · building '
-                      '${SdfFieldCache.pending} · warm-up '
+                      '${MorphCache.currentFields} · building '
+                      '${FluidFieldStore.instance.pending} · warm-up '
                       '${_warmMs == null ? '…' : '${(_warmMs! / 1000).toStringAsFixed(2)} s'}'
-                      ' · snapshots ${SdfStats.snapshots}\n'
-                      'rasterise  ${_stat(SdfStats.rasterMs)}\n'
-                      'distance   ${_stat(SdfStats.transformMs)}\n'
-                      'upload     ${_stat(SdfStats.uploadMs)}\n'
+                      ' · snapshots ${FluidStats.snapshots}\n'
+                      'rasterise  ${_stat(FluidStats.rasterMs)}\n'
+                      'distance   ${_stat(FluidStats.transformMs)}\n'
+                      'upload     ${_stat(FluidStats.uploadMs)}\n'
                       'pacing     ${_pacing()}\n'
                       'frame      ${_frameCosts()}',
                       style: stats,
@@ -388,20 +393,14 @@ class _SdfLabPageState extends State<SdfLabPage>
                       children: <Widget>[
                         SizedBox.square(
                           dimension: _iconSize,
-                          child: _engine == _Engine.sdf
-                              ? SdfMorphIcon(
-                                  key: ValueKey<int>(_generation),
-                                  icon: icon,
-                                  size: _iconSize,
-                                  color: Studio.text,
-                                  style: style,
-                                  resolution: _resolution,
-                                )
-                              : AnimatedMorphIcon(
-                                  icon: icon,
-                                  size: _iconSize,
-                                  color: Studio.text,
-                                ),
+                          child: AnimatedMorphIcon(
+                            key: ValueKey<int>(_generation),
+                            icon: icon,
+                            size: _iconSize,
+                            color: Studio.text,
+                            engine: _fluid ? style : MorphEngine.contour,
+                            spring: _springs[_springName]!,
+                          ),
                         ),
                         const SizedBox(height: 6),
                         Text(

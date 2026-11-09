@@ -1,0 +1,803 @@
+import 'dart:async';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/physics.dart';
+import 'package:flutter/widgets.dart';
+
+import '../morph_engine.dart';
+import '../morph_fallback_details.dart';
+import '../rendering/morph_painter.dart';
+import '../widgets/morph_diagnostics.dart';
+import '../widgets/morph_icon_frame.dart';
+import 'fluid_field.dart';
+
+ui.FragmentProgram? _loadedProgram;
+Object? _programError;
+StackTrace? _programStack;
+
+/// Loads the fluid shader once and caches the program (or the failure).
+///
+/// Apps see package assets under `packages/morphnext`; the package's own tests
+/// run from the package root. The loaded program is cached instead of a
+/// shared future, so every caller awaits a future of its own zone.
+Future<ui.FragmentProgram> fluidProgram() async {
+  final loaded = _loadedProgram;
+  if (loaded != null) return loaded;
+  final error = _programError;
+  if (error != null) {
+    return Future<ui.FragmentProgram>.error(error, _programStack);
+  }
+  try {
+    try {
+      return _loadedProgram = await ui.FragmentProgram.fromAsset(
+        'packages/morphnext/shaders/fluid_morph.frag',
+      );
+    } on Object {
+      return _loadedProgram = await ui.FragmentProgram.fromAsset(
+        'shaders/fluid_morph.frag',
+      );
+    }
+  } catch (error, stack) {
+    _programError = error;
+    _programStack = stack;
+    rethrow;
+  }
+}
+
+/// Makes the shader unavailable, as on a backend without fragment shaders.
+@visibleForTesting
+void debugFailFluidProgram(Object error) {
+  _loadedProgram = null;
+  _programError = error;
+  _programStack = StackTrace.current;
+}
+
+/// Restores normal shader loading after [debugFailFluidProgram].
+@visibleForTesting
+void debugResetFluidProgram() {
+  _programError = null;
+  _programStack = null;
+}
+
+/// Keeps one shader instance per pass: the glyph, then each shadow.
+List<ui.FragmentShader> _syncShaders(
+  List<ui.FragmentShader> shaders,
+  int passes,
+) {
+  final program = _loadedProgram;
+  if (program == null) return shaders;
+  while (shaders.length < passes) {
+    shaders.add(program.fragmentShader());
+  }
+  return shaders;
+}
+
+/// Paints a weighted blend of up to three glyph fields.
+final class FluidPainter extends CustomPainter {
+  FluidPainter({
+    required this.shaders,
+    required this.fields,
+    required this.weights,
+    required this.bell,
+    required this.animation,
+    required this.engine,
+    required this.color,
+    required this.shadows,
+    required this.blendMode,
+    required this.devicePixelRatio,
+  }) : assert(fields.isNotEmpty && fields.length <= 3),
+       assert(shaders.length > shadows.length),
+       super(repaint: animation);
+
+  /// Shader instances: the glyph first, then one per shadow.
+  final List<ui.FragmentShader> shaders;
+  final List<FluidFieldHandle> fields;
+  final List<double> Function(double value) weights;
+  final double Function(double value) bell;
+  final Animation<double> animation;
+  final FluidMorphEngine engine;
+  final Color color;
+  final List<Shadow> shadows;
+  final BlendMode? blendMode;
+  final double devicePixelRatio;
+
+  void _configure(
+    ui.FragmentShader shader,
+    Size size,
+    List<double> w,
+    double b,
+    Color color,
+  ) {
+    final a = color.a;
+    var i = 0;
+    shader
+      ..setFloat(i++, size.width)
+      ..setFloat(i++, size.height)
+      ..setFloat(i++, w[0])
+      ..setFloat(i++, w.length > 1 ? w[1] : 0)
+      ..setFloat(i++, w.length > 2 ? w[2] : 0)
+      ..setFloat(i++, b)
+      ..setFloat(i++, engine.inflate)
+      ..setFloat(i++, engine.softness)
+      ..setFloat(i++, 1 - engine.shrink * b)
+      ..setFloat(i++, fluidPadding)
+      ..setFloat(i++, fluidRange)
+      ..setFloat(i++, devicePixelRatio)
+      ..setFloat(i++, color.r * a)
+      ..setFloat(i++, color.g * a)
+      ..setFloat(i++, color.b * a)
+      ..setFloat(i++, a);
+    for (var f = 0; f < 3; f++) {
+      shader.setImageSampler(
+        f,
+        fields[f < fields.length ? f : fields.length - 1].image,
+        filterQuality: FilterQuality.low,
+      );
+    }
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final value = animation.value;
+    final w = weights(value);
+    final b = bell(value);
+    // Shade only where ink can appear: the union of the glyphs' bounds plus
+    // room for inflation, softness, overshoot and anti-aliasing.
+    var ink = fields.first.field.bounds;
+    for (final handle in fields.skip(1)) {
+      ink = ink.expandToInclude(handle.field.bounds);
+    }
+    final margin = engine.inflate + engine.softness + 0.04 + 2 / size.width;
+    final em = ink
+        .inflate(margin)
+        .intersect(
+          const Rect.fromLTRB(
+            -fluidPadding,
+            -fluidPadding,
+            1 + fluidPadding,
+            1 + fluidPadding,
+          ),
+        );
+    final rect = Rect.fromLTRB(
+      em.left * size.width,
+      em.top * size.height,
+      em.right * size.width,
+      em.bottom * size.height,
+    );
+    for (var s = 0; s < shadows.length; s++) {
+      final shadow = shadows[s];
+      final shader = shaders[s + 1];
+      _configure(shader, size, w, b, shadow.color);
+      canvas
+        ..save()
+        ..translate(shadow.offset.dx, shadow.offset.dy);
+      final sigma = shadow.blurSigma;
+      if (sigma > 0) {
+        canvas.saveLayer(
+          rect.inflate(3 * sigma),
+          Paint()
+            ..imageFilter = ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+        );
+        canvas
+          ..drawRect(rect, Paint()..shader = shader)
+          ..restore();
+      } else {
+        canvas.drawRect(rect, Paint()..shader = shader);
+      }
+      canvas.restore();
+    }
+    _configure(shaders.first, size, w, b, color);
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..shader = shaders.first
+        ..blendMode = blendMode ?? BlendMode.srcOver,
+    );
+  }
+
+  @override
+  bool shouldRepaint(FluidPainter old) =>
+      !listEquals(old.fields, fields) ||
+      old.engine != engine ||
+      old.color != color ||
+      !listEquals(old.shadows, shadows) ||
+      old.blendMode != blendMode ||
+      old.devicePixelRatio != devicePixelRatio;
+}
+
+typedef _Geometry = (TextDirection, Object, int);
+
+/// The fluid engine behind `AnimatedMorphIcon`.
+final class FluidAnimatedIcon extends StatefulWidget {
+  const FluidAnimatedIcon({
+    required this.icon,
+    required this.engine,
+    required this.iconStyle,
+    required this.spring,
+    required this.onEnd,
+    required this.onFallback,
+    required this.semanticLabel,
+    this.initialIcon,
+    super.key,
+  });
+
+  /// The icon to show and morph toward.
+  final IconData icon;
+
+  /// When different from [icon] on mount, the first transition starts here:
+  /// used when a widget switches to this engine together with a new icon.
+  final IconData? initialIcon;
+  final FluidMorphEngine engine;
+  final MorphIconStyle iconStyle;
+  final SpringDescription spring;
+  final VoidCallback? onEnd;
+  final ValueChanged<MorphFallbackDetails>? onFallback;
+  final String? semanticLabel;
+
+  @override
+  State<FluidAnimatedIcon> createState() => _FluidAnimatedIconState();
+}
+
+final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController.unbounded(
+    vsync: this,
+    value: 1,
+  );
+  final List<ui.FragmentShader> _shaders = <ui.FragmentShader>[];
+
+  // Visible shape = (1 - s) * Σ prefixWeights[i] * prefix[i] + s * target,
+  // where s is the spring progress toward [_target].
+  List<FluidFieldHandle> _prefix = const <FluidFieldHandle>[];
+  List<double> _prefixWeights = const <double>[];
+  FluidFieldHandle? _target;
+  late IconData _settledIcon = widget.initialIcon ?? widget.icon;
+  late IconData _fromIcon = _settledIcon;
+  late IconData _targetIcon = _settledIcon;
+  var _transitioning = false;
+  var _failed = false;
+  var _bellCarry = 0.0;
+  var _pendingVelocity = 0.0;
+  var _request = 0;
+  AssetBundle? _bundle;
+  var _devicePixelRatio = 1.0;
+  var _disableAnimations = false;
+  _Geometry? _geometry;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_loadedProgram == null && _programError == null) {
+      fluidProgram().then((_) {
+        if (mounted) setState(() {});
+      }, onError: (Object _) {});
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final initialized = _bundle != null;
+    final bundle = DefaultAssetBundle.of(context);
+    final bundleChanged = !identical(bundle, _bundle);
+    _bundle = bundle;
+    _devicePixelRatio = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1;
+    _disableAnimations = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final geometry = _currentGeometry();
+    final geometryChanged = geometry != _geometry;
+    _geometry = geometry;
+    if (!initialized) {
+      if (_settledIcon != widget.icon) unawaited(_retarget(widget.icon));
+      return;
+    }
+    if (_disableAnimations) {
+      _settle(widget.icon);
+    } else if (bundleChanged || geometryChanged) {
+      _restartForGeometry();
+    }
+  }
+
+  @override
+  void didUpdateWidget(FluidAnimatedIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final geometry = _currentGeometry();
+    final geometryChanged = geometry != _geometry;
+    _geometry = geometry;
+    if (geometryChanged) {
+      _restartForGeometry();
+    } else if (oldWidget.icon != widget.icon) {
+      unawaited(_retarget(widget.icon));
+    }
+  }
+
+  @override
+  void dispose() {
+    _request++;
+    _releaseFields();
+    _controller.dispose();
+    for (final shader in _shaders) {
+      shader.dispose();
+    }
+    super.dispose();
+  }
+
+  int get _resolution =>
+      fluidResolution(widget.iconStyle.size, _devicePixelRatio);
+
+  _Geometry _currentGeometry() => (
+    widget.iconStyle.textDirection,
+    widget.iconStyle.fontSelection,
+    _resolution,
+  );
+
+  Future<FluidFieldHandle> _acquire(IconData icon) =>
+      FluidFieldStore.instance.acquire(
+        _bundle!,
+        icon,
+        widget.iconStyle.textDirection,
+        widget.iconStyle.fontSelection,
+        _resolution,
+      );
+
+  void _releaseFields() {
+    for (final handle in _prefix) {
+      handle.release();
+    }
+    _target?.release();
+    _prefix = const <FluidFieldHandle>[];
+    _prefixWeights = const <double>[];
+    _target = null;
+  }
+
+  /// Fields built for another size, font or direction cannot blend with new
+  /// ones: an active transition restarts from the glyph on screen.
+  void _restartForGeometry() {
+    if (_transitioning) {
+      unawaited(_retarget(widget.icon, restart: true));
+    } else {
+      _settle(widget.icon);
+    }
+  }
+
+  void _settle(IconData icon) {
+    _request++;
+    _controller
+      ..stop()
+      ..value = 1;
+    _releaseFields();
+    _transitioning = false;
+    _failed = false;
+    _bellCarry = 0;
+    _pendingVelocity = 0;
+    _settledIcon = icon;
+    _fromIcon = icon;
+    _targetIcon = icon;
+  }
+
+  // Spring overshoot carries the shape past its endpoints, as in the contour
+  // engine.
+  double _progress(double s) => s.clamp(-0.25, 1.25).toDouble();
+
+  double _bell(double s) {
+    if (_prefix.isEmpty) return 0;
+    final sc = s.clamp(0.0, 1.0);
+    final bell = 4 * sc * (1 - sc);
+    final carry = _bellCarry * (1 - sc);
+    return bell > carry ? bell : carry;
+  }
+
+  List<double> _weights(double s) {
+    final p = _progress(s);
+    return <double>[for (final w in _prefixWeights) (1 - p) * w, p];
+  }
+
+  Future<void> _retarget(IconData icon, {bool restart = false}) async {
+    if (_bundle == null) return;
+    if (_disableAnimations || !_validSpring(widget.spring)) {
+      // Called from widget lifecycle methods; a build follows.
+      _settle(icon);
+      return;
+    }
+    final inTransition = _transitioning;
+    if (!inTransition && icon == _settledIcon) return;
+
+    final request = ++_request;
+    final s = _controller.value;
+    final velocity = inTransition
+        ? (_controller.isAnimating ? _controller.velocity : _pendingVelocity)
+        : 0.0;
+    final bell = inTransition && !restart ? _bell(s) : 0.0;
+    final visible = inTransition
+        ? (_progress(s) < 0.5 ? _fromIcon : _targetIcon)
+        : _settledIcon;
+    final previousPrefix = _prefix;
+    final previousWeights = _weights(s);
+    final previousTarget = _target;
+    final continues =
+        inTransition &&
+        !restart &&
+        !_failed &&
+        previousTarget != null &&
+        previousPrefix.isNotEmpty;
+    _controller.stop();
+    _transitioning = true;
+    _pendingVelocity = velocity;
+
+    final acquired = <FluidFieldHandle>[];
+    void releaseAcquired() {
+      for (final handle in acquired) {
+        handle.release();
+      }
+    }
+
+    try {
+      await fluidProgram();
+      late List<FluidFieldHandle> prefix;
+      late List<double> weights;
+      if (!continues) {
+        // Start from the glyph on screen.
+        prefix = <FluidFieldHandle>[await _acquire(visible)];
+        weights = const <double>[1];
+      } else if (previousPrefix.length == 1) {
+        // First interruption: keep both fields; the shader mixes three.
+        final p = _progress(s);
+        prefix = <FluidFieldHandle>[
+          previousPrefix.first.field.retain(),
+          previousTarget.field.retain(),
+        ];
+        weights = <double>[1 - p, p];
+      } else {
+        // Interrupted again before settling: bake the visible mix once.
+        prefix = <FluidFieldHandle>[
+          await blendFluidFields(<FluidField>[
+            for (final handle in previousPrefix) handle.field,
+            previousTarget.field,
+          ], previousWeights),
+        ];
+        weights = const <double>[1];
+      }
+      acquired.addAll(prefix);
+      final next = await _acquire(icon);
+      acquired.add(next);
+      if (!mounted || request != _request) {
+        releaseAcquired();
+        return;
+      }
+      setState(() {
+        _releaseFields();
+        _prefix = prefix;
+        _prefixWeights = weights;
+        _target = next;
+        _bellCarry = bell;
+        _failed = false;
+        _fromIcon = visible;
+        _targetIcon = icon;
+      });
+    } catch (error, stack) {
+      releaseAcquired();
+      // Unsupported fonts or shaders animate with ordinary Flutter icons.
+      if (!mounted || request != _request) return;
+      reportMorphFailureOnce(
+        from: visible,
+        to: icon,
+        direction: widget.iconStyle.textDirection,
+        error: error,
+        stack: stack,
+        onFallback: widget.onFallback,
+      );
+      setState(() {
+        _releaseFields();
+        _failed = true;
+        _fromIcon = visible;
+        _targetIcon = icon;
+      });
+    }
+
+    _controller.value = 0;
+    final simulation = SpringSimulation(
+      widget.spring,
+      0,
+      1,
+      velocity.clamp(-14.0, 14.0).toDouble(),
+      snapToEnd: true,
+      tolerance: Tolerance(
+        distance: _endpointDistanceTolerance(
+          widget.iconStyle.size,
+          _devicePixelRatio,
+        ),
+      ),
+    );
+    try {
+      await _controller.animateWith(simulation).orCancel;
+    } on TickerCanceled {
+      return; // A newer target or disposal owns the next frame.
+    }
+    if (!mounted || request != _request) return;
+    // Settled: release the fields and draw the plain glyph, so icons at rest
+    // cost nothing on the GPU.
+    setState(() => _settle(icon));
+    widget.onEnd?.call();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final style = widget.iconStyle;
+    final shadows = style.shadows ?? const <Shadow>[];
+    final shaders = _syncShaders(_shaders, 1 + shadows.length);
+    final target = _target;
+    final painter =
+        _prefix.isNotEmpty && target != null && shaders.length > shadows.length
+        ? FluidPainter(
+            shaders: shaders,
+            fields: <FluidFieldHandle>[..._prefix, target],
+            weights: _weights,
+            bell: _bell,
+            animation: _controller,
+            engine: widget.engine,
+            color: style.color,
+            shadows: shadows,
+            blendMode: style.blendMode,
+            devicePixelRatio: _devicePixelRatio,
+          )
+        : null;
+    return MorphIconFrame(
+      from: _fromIcon,
+      to: _targetIcon,
+      progress: _controller,
+      style: style,
+      semanticLabel: widget.semanticLabel,
+      canonical: painter == null && !_failed ? _fromIcon : null,
+      painter: painter,
+    );
+  }
+}
+
+enum _Phase { from, between, to }
+
+/// The fluid engine behind `MorphIcon`.
+final class FluidControlledIcon extends StatefulWidget {
+  const FluidControlledIcon({
+    required this.from,
+    required this.to,
+    required this.progress,
+    required this.engine,
+    required this.iconStyle,
+    required this.onFallback,
+    required this.semanticLabel,
+    super.key,
+  });
+
+  final IconData from;
+  final IconData to;
+  final Animation<double> progress;
+  final FluidMorphEngine engine;
+  final MorphIconStyle iconStyle;
+  final ValueChanged<MorphFallbackDetails>? onFallback;
+  final String? semanticLabel;
+
+  @override
+  State<FluidControlledIcon> createState() => _FluidControlledIconState();
+}
+
+final class _FluidControlledIconState extends State<FluidControlledIcon> {
+  final List<ui.FragmentShader> _shaders = <ui.FragmentShader>[];
+  List<FluidFieldHandle>? _fields;
+  AssetBundle? _bundle;
+  var _devicePixelRatio = 1.0;
+  var _request = 0;
+  late _Phase _phase = _phaseOf(widget.progress.value);
+
+  @override
+  void initState() {
+    super.initState();
+    widget.progress.addListener(_onProgress);
+    if (_loadedProgram == null && _programError == null) {
+      fluidProgram().then((_) {
+        if (mounted) setState(() {});
+      }, onError: (Object _) {});
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bundle = DefaultAssetBundle.of(context);
+    final ratio = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1;
+    if (!identical(bundle, _bundle) || ratio != _devicePixelRatio) {
+      _bundle = bundle;
+      _devicePixelRatio = ratio;
+      _load();
+    }
+  }
+
+  @override
+  void didUpdateWidget(FluidControlledIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.progress != widget.progress) {
+      oldWidget.progress.removeListener(_onProgress);
+      widget.progress.addListener(_onProgress);
+      _phase = _phaseOf(widget.progress.value);
+    }
+    if (oldWidget.from != widget.from ||
+        oldWidget.to != widget.to ||
+        oldWidget.iconStyle.textDirection != widget.iconStyle.textDirection ||
+        oldWidget.iconStyle.fontSelection != widget.iconStyle.fontSelection ||
+        fluidResolution(oldWidget.iconStyle.size, _devicePixelRatio) !=
+            fluidResolution(widget.iconStyle.size, _devicePixelRatio)) {
+      _load();
+    }
+  }
+
+  @override
+  void dispose() {
+    _request++;
+    widget.progress.removeListener(_onProgress);
+    _release();
+    for (final shader in _shaders) {
+      shader.dispose();
+    }
+    super.dispose();
+  }
+
+  static _Phase _phaseOf(double value) {
+    final p = clampMorphProgress(value);
+    if (p <= 0) return _Phase.from;
+    if (p >= 1) return _Phase.to;
+    return _Phase.between;
+  }
+
+  // Rebuild only when the endpoint state changes; frames in between repaint.
+  void _onProgress() {
+    final phase = _phaseOf(widget.progress.value);
+    if (phase != _phase) setState(() => _phase = phase);
+  }
+
+  void _release() {
+    for (final handle in _fields ?? const <FluidFieldHandle>[]) {
+      handle.release();
+    }
+    _fields = null;
+  }
+
+  void _load() {
+    final request = ++_request;
+    _release();
+    final bundle = _bundle;
+    if (bundle == null || widget.from == widget.to) return;
+    final style = widget.iconStyle;
+    final resolution = fluidResolution(style.size, _devicePixelRatio);
+    Future<FluidFieldHandle> field(IconData icon) =>
+        FluidFieldStore.instance.acquire(
+          bundle,
+          icon,
+          style.textDirection,
+          style.fontSelection,
+          resolution,
+        );
+    final from = field(widget.from);
+    final to = field(widget.to);
+    Future.wait<Object>(<Future<Object>>[from, to, fluidProgram()]).then(
+      (results) {
+        final fields = <FluidFieldHandle>[
+          results[0] as FluidFieldHandle,
+          results[1] as FluidFieldHandle,
+        ];
+        if (!mounted || request != _request) {
+          for (final handle in fields) {
+            handle.release();
+          }
+          return;
+        }
+        setState(() => _fields = fields);
+      },
+      onError: (Object error, StackTrace stack) {
+        // Release whichever field did arrive.
+        for (final future in <Future<FluidFieldHandle>>[from, to]) {
+          future.then((handle) => handle.release(), onError: (Object _) {});
+        }
+        // Native icons remain visible when a font or shader is unavailable.
+        if (!mounted || request != _request) return;
+        reportMorphFailureOnce(
+          from: widget.from,
+          to: widget.to,
+          direction: style.textDirection,
+          error: error,
+          stack: stack,
+          onFallback: widget.onFallback,
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final style = widget.iconStyle;
+    final shadows = style.shadows ?? const <Shadow>[];
+    final shaders = _syncShaders(_shaders, 1 + shadows.length);
+    final fields = _fields;
+    IconData? canonical;
+    FluidPainter? painter;
+    if (widget.from == widget.to) {
+      canonical = widget.from;
+    } else if (fields != null && shaders.length > shadows.length) {
+      switch (_phase) {
+        case _Phase.from:
+          canonical = widget.from;
+        case _Phase.to:
+          canonical = widget.to;
+        case _Phase.between:
+          painter = FluidPainter(
+            shaders: shaders,
+            fields: fields,
+            weights: (value) {
+              final p = clampMorphProgress(value);
+              return <double>[1 - p, p];
+            },
+            bell: (value) {
+              final p = clampMorphProgress(value);
+              return 4 * p * (1 - p);
+            },
+            animation: widget.progress,
+            engine: widget.engine,
+            color: style.color,
+            shadows: shadows,
+            blendMode: style.blendMode,
+            devicePixelRatio: _devicePixelRatio,
+          );
+      }
+    }
+    return MorphIconFrame(
+      from: widget.from,
+      to: widget.to,
+      progress: widget.progress,
+      style: style,
+      semanticLabel: widget.semanticLabel,
+      canonical: canonical,
+      painter: painter,
+    );
+  }
+}
+
+/// Prepares the fields of [icons] for the fluid engine, and the shader.
+Future<void> precacheFluidFields(
+  AssetBundle bundle,
+  Iterable<IconData> icons,
+  MorphIconStyle style,
+  double devicePixelRatio,
+) async {
+  final resolution = fluidResolution(style.size, devicePixelRatio);
+  final handles =
+      await Future.wait<FluidFieldHandle>(<Future<FluidFieldHandle>>[
+        for (final icon in icons)
+          FluidFieldStore.instance.acquire(
+            bundle,
+            icon,
+            style.textDirection,
+            style.fontSelection,
+            resolution,
+            urgent: false,
+          ),
+      ]);
+  // The cache keeps its own reference when the field budget allows.
+  for (final handle in handles) {
+    handle.release();
+  }
+  await fluidProgram();
+}
+
+bool _validSpring(SpringDescription spring) =>
+    spring.mass.isFinite &&
+    spring.mass > 0 &&
+    spring.stiffness.isFinite &&
+    spring.stiffness > 0 &&
+    spring.damping.isFinite &&
+    spring.damping > 0;
+
+double _endpointDistanceTolerance(double size, double devicePixelRatio) {
+  final physicalExtent = size * devicePixelRatio;
+  if (!physicalExtent.isFinite || physicalExtent <= 0) {
+    return Tolerance.defaultTolerance.distance;
+  }
+  return (0.05 / physicalExtent).clamp(1e-6, 1e-3).toDouble();
+}

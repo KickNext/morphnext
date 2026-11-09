@@ -1,6 +1,6 @@
-// Spike benchmark for the experimental SDF engine. Run in profile mode:
-// flutter run -d windows --profile -t lib/sdf_bench_main.dart
-// Prints one `SDF_BENCH_RESULT {json}` line and exits.
+// Benchmark for the fluid and outline engines. Run in profile mode:
+// flutter run -d windows --profile -t lib/fluid_bench_main.dart
+// Prints one `FLUID_BENCH_RESULT {json}` line and exits.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -9,6 +9,11 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:morphnext/morphnext.dart';
+// ignore: implementation_imports
+import 'package:morphnext/src/fluid/fluid_field.dart';
+// ignore: implementation_imports
+import 'package:morphnext/src/font/font_selection.dart';
+// ignore: implementation_imports
 import 'package:morphnext/src/morph_repository.dart';
 
 import 'icon_catalog.dart';
@@ -44,7 +49,7 @@ Map<String, double> _summary(List<double> values) {
   };
 }
 
-enum _Engine { none, sdf, contour }
+enum _Engine { none, fluid, outline }
 
 class _Bench extends StatefulWidget {
   const _Bench();
@@ -108,6 +113,7 @@ class _BenchState extends State<_Bench> {
 
   Future<void> _run() async {
     await SchedulerBinding.instance.endOfFrame;
+    if (!mounted) return;
     final bundle = DefaultAssetBundle.of(context);
     final direction = Directionality.of(context);
     final result = <String, Object>{
@@ -124,18 +130,25 @@ class _BenchState extends State<_Bench> {
     }
     for (final size in [128, 256, 512]) {
       setState(() => _status = 'fields $size');
-      SdfFieldCache.clear();
-      SdfStats.reset();
+      MorphCache.clear();
+      FluidStats.reset();
       final watch = Stopwatch()..start();
       for (final icon in icons) {
-        await SdfFieldCache.fieldFor(bundle, icon, direction, size);
+        final handle = await FluidFieldStore.instance.acquire(
+          bundle,
+          icon,
+          direction,
+          defaultMorphFontSelection,
+          size,
+        );
+        handle.release();
       }
       result['field_$size'] = {
         'glyphs': icons.length,
         'wall_ms_total': watch.elapsedMicroseconds / 1000,
-        'raster_ms': _summary(SdfStats.rasterMs),
-        'distance_ms': _summary(SdfStats.transformMs),
-        'upload_ms': _summary(SdfStats.uploadMs),
+        'raster_ms': _summary(FluidStats.rasterMs),
+        'distance_ms': _summary(FluidStats.transformMs),
+        'upload_ms': _summary(FluidStats.uploadMs),
       };
     }
 
@@ -152,7 +165,7 @@ class _BenchState extends State<_Bench> {
 
     // 3. Frame cost with the whole grid animating (fields/plans warm).
     for (final sparse in [false, true]) {
-      for (final engine in [_Engine.none, _Engine.sdf, _Engine.contour]) {
+      for (final engine in [_Engine.none, _Engine.fluid, _Engine.outline]) {
         setState(() {
           _engine = engine;
           _sparse = sparse;
@@ -168,7 +181,7 @@ class _BenchState extends State<_Bench> {
     }
 
     // ignore: avoid_print
-    print('SDF_BENCH_RESULT ${jsonEncode(result)}');
+    print('FLUID_BENCH_RESULT ${jsonEncode(result)}');
     exit(0);
   }
 
@@ -182,7 +195,7 @@ class _BenchState extends State<_Bench> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'SDF bench · $_status',
+              'Morph bench · $_status',
               style: const TextStyle(color: Colors.white70),
             ),
             const SizedBox(height: 8),
@@ -199,13 +212,13 @@ class _BenchState extends State<_Bench> {
                         size: 64,
                         color: Colors.white,
                       ),
-                      _Engine.sdf => SdfMorphIcon(
+                      _Engine.fluid => AnimatedMorphIcon(
+                        engine: FluidMorphEngine.soft,
                         icon: (_showTo != _flipped.contains(index)) ? b : a,
                         size: 64,
                         color: Colors.white,
-                        style: MorphStyle.soft,
                       ),
-                      _Engine.contour => AnimatedMorphIcon(
+                      _Engine.outline => AnimatedMorphIcon(
                         icon: (_showTo != _flipped.contains(index)) ? b : a,
                         size: 64,
                         color: Colors.white,

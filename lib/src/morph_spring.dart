@@ -7,4 +7,7 @@ abstract final class MorphSprings {
 
   /// A fast transition with subtle overshoot.
   static const snappy = SpringDescription(mass: 1, stiffness: 420, damping: 30);
+
+  /// A lively transition with visible overshoot.
+  static const bouncy = SpringDescription(mass: 1, stiffness: 420, damping: 18);
 }

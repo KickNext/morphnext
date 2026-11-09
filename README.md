@@ -51,10 +51,54 @@ The widgets accept the same visual font controls as Flutter's `Icon`:
 `fill`, `weight`, `grade`, `opticalSize`, `shadows`, `blendMode`, and
 `fontWeight`. Values not supplied directly are inherited from `IconTheme`.
 
+## Engines
+
+Two engines turn one icon into another. Both handle every pair; they differ in
+character, and you always choose one explicitly with `engine`.
+
+| Engine | How shapes change | Best for |
+| --- | --- | --- |
+| `MorphEngine.contour` (default) | Contours travel, rotate and scale into the target's contours. Vector-exact at any size. | Related shapes: an arrow turning around, play ↔ pause, check ↔ close. |
+| `MorphEngine.fluid` | Material flows: shared parts stay put, new parts grow from the nearest ink, removed parts recede into it. | State variants (on ↔ off, outlined ↔ filled, unlocked ↔ locked) and unrelated shapes. |
+
+```dart
+AnimatedMorphIcon(
+  icon: muted ? Icons.volume_off : Icons.volume_up,
+  engine: FluidMorphEngine.soft,
+)
+```
+
+The fluid engine's look is part of the engine value: `FluidMorphEngine.crisp`
+(the same as `MorphEngine.fluid`), `liquid` (parts swell slightly so they stay
+connected) or `soft` (edges soften and the glyph briefly shrinks). Build your
+own with `FluidMorphEngine(inflate:, softness:, shrink:)` or `copyWith`. Every
+effect peaks mid-transition and vanishes at the endpoints, so settled icons are
+exact. Overshoot comes from `spring` in both engines; try
+`MorphSprings.bouncy`.
+
+The engine in effect when `icon` changes runs that transition, so you can pick
+one per pair:
+
+```dart
+AnimatedMorphIcon(
+  icon: icon,
+  engine: isStateVariant ? FluidMorphEngine.soft : MorphEngine.contour,
+)
+```
+
+Changing only the kind of engine settles on the current icon; changing the
+options of a fluid engine applies to the running transition.
+
+The fluid engine prepares each icon once (not each pair), within the
+[cache](#performance-and-caching) limits, and draws frames with a fragment
+shader that ships with the package. Icons at rest are drawn as ordinary glyphs.
+It is experimental: its options and rendering may change in a minor release
+before 1.0.
+
 ## Controlled morph
 
 Use any `Animation<double>` for gestures, scrolling, or a timeline. Progress is
-clamped to `0`–`1`.
+clamped to `0`–`1`. `MorphIcon` accepts the same `engine`.
 
 ```dart
 MorphIcon(
@@ -148,11 +192,19 @@ morphs are not counted. `currentBytes` is the size of vector buffers owned by
 retained morphs; it excludes decoded fonts, sampled source shapes, Dart object
 overhead, and memory owned by Flutter. Use `MorphCache.clear()` to empty the
 cache, `MorphCache.disable()` to empty and disable it, and `MorphCache.reset()`
-to restore `defaultMaxMorphs` and `defaultMaxBytes`. `configure` throws
-`ArgumentError` unless both limits are positive.
+to restore the defaults. `configure` throws `ArgumentError` unless every
+limit is positive.
+
+The fluid engine's prepared icons share the same cache under a separate byte
+budget, `maxFieldBytes` (32 MiB by default; pass it to `configure`).
+`currentFields` and `currentFieldBytes` report them, and `clear`, `disable`
+and `reset` apply to them too. A prepared icon costs about 128 KiB up to
+roughly 34 logical pixels at 3× density, 512 KiB up to about 68, and 2 MiB
+above that. Icons used by a running transition stay alive until it settles.
 
 Prepare a known pair before the first interaction, for example from
-`didChangeDependencies` or an event handler:
+`didChangeDependencies` or an event handler, with the same `engine` as the
+widget:
 
 ```dart
 await precacheMorph(
@@ -172,6 +224,12 @@ disabled no completed plan is retained. Eviction can make later preparation
 necessary again. The returned future completes with an error if preparation
 fails; catch it if unavailable
 fonts are expected. Equal icons require no loading.
+
+With a fluid engine each icon is prepared once for every pair it joins, along
+with the shader, so `bidirectional` has no effect. Detail depends on the
+displayed size, so also pass the widget's `size` and `applyTextScaling` when
+they differ from the ambient `IconTheme`; any size of the same detail tier
+hits the cache.
 
 Both widgets accept `onFallback` for diagnostics in debug and release:
 
@@ -198,6 +256,9 @@ a standalone Flutter frame-timing harness.
 
 morphnext preserves filled contour topology and keeps holes open, but arbitrary
 icon pairs can still produce an artistically surprising intermediate shape.
+Neither engine knows what an icon means: `contour` may twist unrelated
+contours, and `fluid` cannot rotate parts (an arrow changes its head rather
+than turning around).
 The renderer is monochrome and accepts bundled font-backed `IconData`; it does
 not morph arbitrary Flutter `Path` objects or SVG artwork.
 

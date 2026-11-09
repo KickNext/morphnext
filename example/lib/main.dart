@@ -15,7 +15,7 @@ import 'endless_morph_showcase.dart';
 import 'icon_browser.dart';
 import 'icon_catalog.dart';
 import 'install_block.dart';
-import 'sdf_lab.dart';
+import 'fluid_lab.dart';
 import 'site_chrome.dart';
 import 'studio.dart';
 
@@ -281,9 +281,9 @@ GoRouter _buildRouter({
         StatefulShellBranch(
           routes: <RouteBase>[
             GoRoute(
-              path: '/sdf-lab',
-              name: 'sdf-lab',
-              builder: (context, state) => const SdfLabPage(),
+              path: '/fluid-lab',
+              name: 'fluid-lab',
+              builder: (context, state) => const FluidLabPage(),
             ),
           ],
         ),
@@ -442,6 +442,7 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
   static const _springChoices = <_SpringChoice>[
     (label: 'Smooth', spring: MorphSprings.smooth),
     (label: 'Snappy', spring: MorphSprings.snappy),
+    (label: 'Bouncy', spring: MorphSprings.bouncy),
   ];
 
   static const _curveChoices = <({String label, Curve curve})>[
@@ -460,10 +461,21 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
     (label: 'Violet', color: Color(0xFFD7AEFB)),
   ];
 
+  static const _looks = <String, FluidMorphEngine>{
+    'crisp': FluidMorphEngine.crisp,
+    'liquid': FluidMorphEngine.liquid,
+    'soft': FluidMorphEngine.soft,
+  };
+
   IconData _heroFrom = Icons.menu;
   IconData _heroTo = Icons.close;
   var _heroShowingTo = false;
   var _heroMotion = _HeroMotion.spring;
+  var _heroFluid = false;
+  var _heroLook = 'soft';
+
+  MorphEngine get _heroEngine =>
+      _heroFluid ? _looks[_heroLook]! : MorphEngine.contour;
   var _heroSize = 184.0;
   var _heroProgress = 0.0;
   Color? _heroColor;
@@ -731,6 +743,7 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
                     'primary-morph-${pair.from.codePoint}-${pair.to.codePoint}',
                   ),
             icon: target,
+            engine: _heroEngine,
             spring: _effectiveHeroSpring,
             size: _heroSize,
             color: _heroColor,
@@ -743,6 +756,7 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
             from: pair.from,
             to: pair.to,
             progress: AlwaysStoppedAnimation<double>(_heroProgress),
+            engine: _heroEngine,
             size: _heroSize,
             color: _heroColor,
             semanticLabel: 'Primary morph preview',
@@ -1216,6 +1230,42 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
       ),
       const SizedBox(height: 10),
       _swatchRow(),
+      const SizedBox(height: 22),
+      _sectionLabel('ENGINE'),
+      Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: <Widget>[
+          for (final fluid in const <bool>[false, true])
+            ChoiceChip(
+              key: ValueKey<String>(fluid ? 'engine-fluid' : 'engine-contour'),
+              label: Text(
+                fluid ? 'Fluid · material flows' : 'Contour · parts move',
+              ),
+              selected: _heroFluid == fluid,
+              showCheckmark: false,
+              onSelected: (_) => setState(() => _heroFluid = fluid),
+            ),
+        ],
+      ),
+      if (_heroFluid) ...<Widget>[
+        const SizedBox(height: 14),
+        _sectionLabel('FLUID LOOK'),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: <Widget>[
+            for (final name in _looks.keys)
+              ChoiceChip(
+                key: ValueKey<String>('look-$name'),
+                label: Text(name),
+                selected: _heroLook == name,
+                showCheckmark: false,
+                onSelected: (_) => setState(() => _heroLook = name),
+              ),
+          ],
+        ),
+      ],
       const SizedBox(height: 24),
       if (_heroMotion == _HeroMotion.spring) ...<Widget>[
         _sectionLabel('SPRING PHYSICS'),
@@ -1329,6 +1379,7 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
     return 'AnimatedMorphIcon(\n'
         '  icon: ${_iconCode(_heroShowingTo ? _heroTo : _heroFrom)},\n'
         '  size: ${_heroSize.round()},\n'
+        '$_engineCode'
         '  spring: SpringDescription(\n'
         '    mass: ${spring.mass.toStringAsFixed(2)},\n'
         '    stiffness: ${spring.stiffness.toStringAsFixed(1)},\n'
@@ -1348,12 +1399,16 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
         '  from: ${_iconCode(_heroFrom)},\n'
         '  to: ${_iconCode(_heroTo)},\n'
         '  size: ${_heroSize.round()},\n'
+        '$_engineCode'
         '  progress: CurvedAnimation(\n'
         '    parent: controller, // ${_manualDuration.inMilliseconds} ms\n'
         '    curve: Curves.$curve,\n'
         '  ),\n'
         ')';
   }
+
+  String get _engineCode =>
+      _heroFluid ? '  engine: FluidMorphEngine.$_heroLook,\n' : '';
 
   String _iconCode(IconData icon) {
     final entry = iconCatalogByIcon[icon];

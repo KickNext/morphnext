@@ -1,5 +1,5 @@
-// Spike capture: many icon pairs morphing with the real SdfMorphIcon shader.
-// flutter test tool/zz_sdf_grid_capture_test.dart --dart-define=OUT=<dir> --dart-define=STYLE=soft
+// Capture: many icon pairs morphing with the fluid engine's real shader.
+// flutter test tool/zz_fluid_grid_capture_test.dart --dart-define=OUT=<dir> --dart-define=STYLE=soft
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -10,6 +10,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:morphnext/morphnext.dart';
+import 'package:morphnext/src/fluid/fluid_field.dart' show FluidFieldStore;
 import 'package:morphnext_example/icon_catalog.dart';
 
 const _out = String.fromEnvironment('OUT');
@@ -62,13 +63,12 @@ void main() {
     }
   });
 
-  testWidgets('sdf grid', (tester) async {
+  testWidgets('fluid grid', (tester) async {
     Directory(_out).createSync(recursive: true);
     final style = switch (_styleName) {
-      'base' => MorphStyle.base,
-      'liquid' => MorphStyle.liquid,
-      'bouncy' => MorphStyle.bouncy,
-      _ => MorphStyle.soft,
+      'crisp' => FluidMorphEngine.crisp,
+      'liquid' => FluidMorphEngine.liquid,
+      _ => FluidMorphEngine.soft,
     };
     final random = math.Random(7);
     final pairs = <(IconData, IconData)>[..._curated];
@@ -117,11 +117,14 @@ void main() {
                       SizedBox.square(
                         dimension: cell,
                         child: Center(
-                          child: SdfMorphIcon(
+                          child: AnimatedMorphIcon(
+                            engine: style,
+                            spring: _styleName == 'bouncy'
+                                ? MorphSprings.bouncy
+                                : MorphSprings.snappy,
                             icon: showTo ? b : a,
                             size: icon,
                             color: const Color(0xffe8eaed),
-                            style: style,
                           ),
                         ),
                       ),
@@ -139,7 +142,7 @@ void main() {
           () => Future<void>.delayed(const Duration(milliseconds: 2)),
         );
         await tester.pump(const Duration(milliseconds: 1));
-        if (i > 20 && SdfFieldCache.pending == 0) break;
+        if (i > 20 && FluidFieldStore.instance.pending == 0) break;
       }
     }
 
@@ -169,7 +172,7 @@ void main() {
           () => Future<void>.delayed(const Duration(milliseconds: 2)),
         );
         await tester.pump();
-        if (i > 10 && SdfFieldCache.pending == 0) break;
+        if (i > 10 && FluidFieldStore.instance.pending == 0) break;
       }
       for (var ms = 0; ms < 720; ms += 16) {
         await tester.pump(const Duration(milliseconds: 16));

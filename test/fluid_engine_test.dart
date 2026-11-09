@@ -1,0 +1,465 @@
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:morphnext/morphnext.dart';
+import 'package:morphnext/src/fluid/fluid_field.dart';
+import 'package:morphnext/src/fluid/fluid_morph.dart';
+import 'package:morphnext/src/font/font_selection.dart';
+import 'package:morphnext/src/morph_repository.dart';
+import 'package:morphnext/src/rendering/morph_painter.dart';
+
+import 'support/test_icons.dart';
+
+void main() {
+  setUp(() {
+    MorphCache.reset();
+    debugResetFluidProgram();
+  });
+
+  group('FluidMorphEngine', () {
+    test('has value equality, presets and copyWith', () {
+      expect(MorphEngine.fluid, FluidMorphEngine.crisp);
+      expect(
+        const FluidMorphEngine(inflate: 0.008, softness: 0.045, shrink: 0.05),
+        FluidMorphEngine.soft,
+      );
+      expect(
+        FluidMorphEngine.soft.copyWith(shrink: 0),
+        const FluidMorphEngine(inflate: 0.008, softness: 0.045),
+      );
+      expect(MorphEngine.contour, const ContourMorphEngine());
+      expect(MorphEngine.contour, isNot(MorphEngine.fluid));
+      expect(FluidMorphEngine.liquid.toString(), contains('inflate: 0.012'));
+    });
+  });
+
+  testWidgets('a field is negative in ink and matches the glyph bounds', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    FluidFieldHandle? handle;
+    final future = FluidFieldStore.instance
+        .acquire(
+          bundle,
+          testSquareWithHoleIcon,
+          TextDirection.ltr,
+          defaultMorphFontSelection,
+          128,
+        )
+        .then((value) => handle = value);
+    await _pumpUntil(tester, () => handle != null);
+    await future;
+    final field = handle!.field;
+
+    final shape = (await tester.runAsync(
+      () => MorphRepository.forBundle(
+        bundle,
+      ).shapeFor(testSquareWithHoleIcon, TextDirection.ltr),
+    ))!;
+    var minX = double.infinity, minY = double.infinity;
+    var maxX = -double.infinity, maxY = -double.infinity;
+    for (final contour in shape.contours) {
+      for (var i = 0; i < contour.points.length; i += 2) {
+        final x = contour.points[i], y = contour.points[i + 1];
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    final texel = (1 + 2 * fluidPadding) / field.size;
+    expect(field.bounds.left, closeTo(minX, 2 * texel));
+    expect(field.bounds.top, closeTo(minY, 2 * texel));
+    expect(field.bounds.right, closeTo(maxX, 2 * texel));
+    expect(field.bounds.bottom, closeTo(maxY, 2 * texel));
+
+    double at(double x, double y) {
+      final gx = ((x + fluidPadding) / texel).floor();
+      final gy = ((y + fluidPadding) / texel).floor();
+      return field.data[gy * field.size + gx];
+    }
+
+    expect(at(-0.1, -0.1), greaterThan(0));
+    expect(field.data.reduce((a, b) => a < b ? a : b), lessThan(0));
+    // The square's hole is outside the ink, inside its bounds.
+    final b = field.bounds;
+    var hole = 0;
+    for (var y = b.top + texel; y < b.bottom - texel; y += texel) {
+      for (var x = b.left + texel; x < b.right - texel; x += texel) {
+        if (at(x, y) > 0) hole++;
+      }
+    }
+    expect(hole, greaterThan(0));
+    handle!.release();
+  });
+
+  testWidgets('fluid transition is native at rest and shaded in between', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    var ends = 0;
+    Widget host(IconData icon) => _host(
+      bundle,
+      AnimatedMorphIcon(
+        icon: icon,
+        size: 48,
+        engine: FluidMorphEngine.soft,
+        onEnd: () => ends++,
+      ),
+    );
+
+    await tester.pumpWidget(host(testQuadraticIcon));
+    expect(find.byIcon(testQuadraticIcon), findsOneWidget);
+    expect(_fluidPaint, findsNothing);
+    expect(bundle.loadCount('FontManifest.json'), 0);
+
+    await tester.pumpWidget(host(testCompositeIcon));
+    await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+    expect(find.byType(Icon), findsNothing);
+
+    await tester.pumpAndSettle();
+    expect(_fluidPaint, findsNothing);
+    expect(find.byIcon(testCompositeIcon), findsOneWidget);
+    expect(ends, 1);
+  });
+
+  testWidgets('repeated interruptions continue and settle on the last icon', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    var ends = 0;
+    Widget host(IconData icon) => _host(
+      bundle,
+      AnimatedMorphIcon(
+        icon: icon,
+        engine: MorphEngine.fluid,
+        onEnd: () => ends++,
+      ),
+    );
+
+    await tester.pumpWidget(host(testQuadraticIcon));
+    await tester.pumpWidget(host(testCompositeIcon));
+    await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+    await tester.pump(const Duration(milliseconds: 40));
+    await tester.pumpWidget(host(testSquareWithHoleIcon));
+    await _pumpUntil(tester, () => _painter(tester).fields.length == 3);
+    // A further target before the previous one settles bakes the visible mix
+    // instead of jumping back to an endpoint.
+    await tester.pump(const Duration(milliseconds: 30));
+    await tester.pumpWidget(host(testDiamondWithHoleIcon));
+    await _pumpUntil(
+      tester,
+      () =>
+          _fluidPaint.evaluate().isNotEmpty &&
+          _painter(tester).fields.length == 2 &&
+          _painter(tester).animation.value < 0.5,
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byIcon(testDiamondWithHoleIcon), findsOneWidget);
+    expect(ends, 1);
+  });
+
+  testWidgets('changing engine and icon together animates with the new one', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    var ends = 0;
+    Widget host(IconData icon, MorphEngine engine) => _host(
+      bundle,
+      AnimatedMorphIcon(icon: icon, engine: engine, onEnd: () => ends++),
+    );
+
+    await tester.pumpWidget(host(testQuadraticIcon, MorphEngine.contour));
+    await tester.pumpWidget(host(testCompositeIcon, MorphEngine.fluid));
+    await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    expect(find.byIcon(testCompositeIcon), findsOneWidget);
+    expect(ends, 1);
+
+    await tester.pumpWidget(host(testQuadraticIcon, MorphEngine.contour));
+    await _pumpUntil(
+      tester,
+      () => find
+          .byWidgetPredicate(
+            (widget) => widget is CustomPaint && widget.painter is MorphPainter,
+          )
+          .evaluate()
+          .isNotEmpty,
+    );
+    await tester.pumpAndSettle();
+    // The contour engine settles on its final vector frame.
+    expect(_fluidPaint, findsNothing);
+    expect(ends, 2);
+  });
+
+  testWidgets('changing only the engine kind settles on the icon', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    Widget host(MorphEngine? engine) => _host(
+      bundle,
+      AnimatedMorphIcon(icon: testQuadraticIcon, engine: engine),
+    );
+
+    await tester.pumpWidget(host(null));
+    await tester.pumpWidget(host(FluidMorphEngine.liquid));
+    await tester.pump();
+
+    expect(find.byIcon(testQuadraticIcon), findsOneWidget);
+    expect(find.byType(CustomPaint), findsNothing);
+  });
+
+  testWidgets('new fluid options apply to a running transition', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    var ends = 0;
+    Widget host(IconData icon, FluidMorphEngine engine) => _host(
+      bundle,
+      AnimatedMorphIcon(icon: icon, engine: engine, onEnd: () => ends++),
+    );
+
+    await tester.pumpWidget(host(testQuadraticIcon, FluidMorphEngine.crisp));
+    await tester.pumpWidget(host(testCompositeIcon, FluidMorphEngine.crisp));
+    await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+    await tester.pump(const Duration(milliseconds: 30));
+    await tester.pumpWidget(host(testCompositeIcon, FluidMorphEngine.soft));
+
+    expect(_painter(tester).engine, FluidMorphEngine.soft);
+    await tester.pumpAndSettle();
+    expect(ends, 1);
+  });
+
+  testWidgets('a size change mid-transition restarts and still ends', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    var ends = 0;
+    Widget host(IconData icon, double size) => _host(
+      bundle,
+      AnimatedMorphIcon(
+        icon: icon,
+        size: size,
+        engine: MorphEngine.fluid,
+        onEnd: () => ends++,
+      ),
+    );
+
+    await tester.pumpWidget(host(testQuadraticIcon, 24));
+    await tester.pumpWidget(host(testCompositeIcon, 24));
+    await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+    await tester.pump(const Duration(milliseconds: 40));
+    // 24 → 160 crosses a field resolution tier.
+    await tester.pumpWidget(host(testCompositeIcon, 160));
+    await _pumpUntil(
+      tester,
+      () =>
+          _fluidPaint.evaluate().isNotEmpty &&
+          _painter(tester).fields.first.field.size > 128,
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byIcon(testCompositeIcon), findsOneWidget);
+    expect(ends, 1);
+  });
+
+  testWidgets('reduced motion swaps fluid icons without frames between', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    Widget host(IconData icon) => MediaQuery(
+      data: const MediaQueryData(disableAnimations: true),
+      child: _host(
+        bundle,
+        AnimatedMorphIcon(icon: icon, engine: MorphEngine.fluid),
+      ),
+    );
+
+    await tester.pumpWidget(host(testQuadraticIcon));
+    await tester.pumpWidget(host(testCompositeIcon));
+    await tester.pump();
+
+    expect(_fluidPaint, findsNothing);
+    expect(find.byIcon(testCompositeIcon), findsOneWidget);
+  });
+
+  testWidgets('an unavailable shader reports a fallback and swaps midway', (
+    tester,
+  ) async {
+    debugFailFluidProgram(UnsupportedError('no fragment shaders'));
+    addTearDown(debugResetFluidProgram);
+    final bundle = fixtureBundle();
+    final fallbacks = <MorphFallbackDetails>[];
+    var ends = 0;
+    Widget host(IconData icon) => _host(
+      bundle,
+      AnimatedMorphIcon(
+        icon: icon,
+        engine: MorphEngine.fluid,
+        onFallback: fallbacks.add,
+        onEnd: () => ends++,
+      ),
+    );
+
+    await tester.pumpWidget(host(testQuadraticIcon));
+    await tester.pumpWidget(host(testCompositeIcon));
+    await _pumpUntil(tester, () => fallbacks.isNotEmpty);
+    expect(fallbacks.single.error, isA<UnsupportedError>());
+
+    await tester.pumpAndSettle();
+    expect(_fluidPaint, findsNothing);
+    expect(find.byIcon(testCompositeIcon), findsOneWidget);
+    expect(ends, 1);
+  });
+
+  testWidgets('shadows are drawn in the transition too', (tester) async {
+    final bundle = fixtureBundle();
+    const shadows = <Shadow>[
+      Shadow(color: Color(0x80000000), offset: Offset(1, 2), blurRadius: 3),
+    ];
+    Widget host(IconData icon) => _host(
+      bundle,
+      AnimatedMorphIcon(
+        icon: icon,
+        engine: MorphEngine.fluid,
+        shadows: shadows,
+        blendMode: BlendMode.multiply,
+      ),
+    );
+
+    await tester.pumpWidget(host(testQuadraticIcon));
+    await tester.pumpWidget(host(testCompositeIcon));
+    await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+    await tester.pump(const Duration(milliseconds: 40));
+
+    final painter = _painter(tester);
+    expect(painter.shadows, shadows);
+    expect(painter.shaders, hasLength(2));
+    expect(painter.blendMode, BlendMode.multiply);
+    expect(tester.takeException(), isNull);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('controlled fluid morph is native at its endpoints', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    final progress = ValueNotifier<double>(0.5);
+    await tester.pumpWidget(
+      _host(
+        bundle,
+        MorphIcon(
+          from: testQuadraticIcon,
+          to: testCompositeIcon,
+          progress: _ValueAnimation(progress),
+          engine: FluidMorphEngine.soft,
+        ),
+      ),
+    );
+    await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+
+    progress.value = 1;
+    await tester.pump();
+    expect(_fluidPaint, findsNothing);
+    expect(find.byIcon(testCompositeIcon), findsOneWidget);
+
+    progress.value = 0;
+    await tester.pump();
+    expect(find.byIcon(testQuadraticIcon), findsOneWidget);
+  });
+
+  testWidgets('fluid fields follow MorphCache limits', (tester) async {
+    final bundle = fixtureBundle();
+    late BuildContext context;
+    await tester.pumpWidget(
+      _host(
+        bundle,
+        Builder(
+          builder: (inner) {
+            context = inner;
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+
+    Future<void> precache() async {
+      var done = false;
+      final future = precacheMorph(
+        context,
+        from: testQuadraticIcon,
+        to: testCompositeIcon,
+        engine: MorphEngine.fluid,
+        size: 48,
+      ).then((_) => done = true);
+      await _pumpUntil(tester, () => done);
+      await future;
+    }
+
+    await precache();
+    expect(MorphCache.currentFields, 2);
+    expect(MorphCache.currentFieldBytes, greaterThan(0));
+    expect(
+      MorphCache.currentFieldBytes,
+      lessThanOrEqualTo(MorphCache.maxFieldBytes),
+    );
+
+    MorphCache.clear();
+    expect(MorphCache.currentFields, 0);
+
+    MorphCache.disable();
+    await precache();
+    expect(MorphCache.currentFields, 0);
+    expect(MorphCache.maxFieldBytes, 0);
+  });
+}
+
+final Finder _fluidPaint = find.byWidgetPredicate(
+  (widget) => widget is CustomPaint && widget.painter is FluidPainter,
+);
+
+FluidPainter _painter(WidgetTester tester) =>
+    tester.widget<CustomPaint>(_fluidPaint).painter! as FluidPainter;
+
+Future<void> _pumpUntil(WidgetTester tester, bool Function() condition) async {
+  for (var i = 0; i < 400; i++) {
+    if (condition()) return;
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 2)),
+    );
+    await tester.pump();
+  }
+  fail('Condition was not met');
+}
+
+Widget _host(AssetBundle bundle, Widget child) => DefaultAssetBundle(
+  bundle: bundle,
+  child: Directionality(
+    textDirection: TextDirection.ltr,
+    child: IconTheme(
+      data: const IconThemeData(size: 24, color: Color(0xff123456)),
+      child: Center(child: child),
+    ),
+  ),
+);
+
+final class _ValueAnimation extends Animation<double>
+    with AnimationLocalListenersMixin, AnimationLocalStatusListenersMixin {
+  _ValueAnimation(this._value) {
+    _value.addListener(notifyListeners);
+  }
+
+  final ValueNotifier<double> _value;
+
+  @override
+  double get value => _value.value;
+
+  @override
+  AnimationStatus get status => AnimationStatus.forward;
+
+  @override
+  void didRegisterListener() {}
+
+  @override
+  void didUnregisterListener() {}
+}

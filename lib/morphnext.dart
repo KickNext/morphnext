@@ -9,8 +9,7 @@ export 'src/morph_glyph.dart'
     show MorphFont, MorphGlyph, MorphOutline, MorphOutlinePlan;
 export 'src/morph_spring.dart' show MorphSprings;
 export 'src/precache_morph.dart' show precacheMorph;
-export 'src/sdf/morph_style.dart' show MorphStyle;
-export 'src/sdf/sdf_field.dart' show SdfFieldCache, SdfStats;
-export 'src/sdf/sdf_morph_icon.dart' show SdfMorphIcon;
+export 'src/morph_engine.dart'
+    show ContourMorphEngine, FluidMorphEngine, MorphEngine;
 export 'src/widgets/animated_morph_icon.dart' show AnimatedMorphIcon;
 export 'src/widgets/morph_icon.dart' show MorphIcon;

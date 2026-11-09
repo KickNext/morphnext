@@ -3,9 +3,16 @@ import 'dart:collection';
 /// A least-recently-used cache bounded by both entry count and retained bytes.
 final class SizedLruCache<K extends Object, V extends Object> {
   /// Creates an empty cache with hard entry-count and byte-size limits.
-  SizedLruCache({required this.maximumSize, required this.maximumSizeBytes})
-    : assert(maximumSize >= 0),
-      assert(maximumSizeBytes >= 0);
+  SizedLruCache({
+    required this.maximumSize,
+    required this.maximumSizeBytes,
+    this.onEvict,
+  }) : assert(maximumSize >= 0),
+       assert(maximumSizeBytes >= 0);
+
+  /// Called with every value that leaves the cache: evicted, replaced,
+  /// removed or cleared.
+  final void Function(V value)? onEvict;
 
   /// The maximum number of retained entries.
   final int maximumSize;
@@ -59,8 +66,10 @@ final class SizedLruCache<K extends Object, V extends Object> {
 
   /// Removes every retained entry.
   void clear() {
+    final values = <V>[for (final entry in _entries.values) entry.value];
     _entries.clear();
     _currentSizeBytes = 0;
+    if (onEvict case final evict?) values.forEach(evict);
   }
 
   /// Records [sizeBytes] if [value] is still the value retained for [key].
@@ -68,8 +77,11 @@ final class SizedLruCache<K extends Object, V extends Object> {
     assert(sizeBytes >= 0);
     final entry = _entries[key];
     if (entry == null || !identical(entry.value, value)) return false;
-    _remove(key);
-    if (sizeBytes > maximumSizeBytes || maximumSize == 0) return true;
+    _remove(key, notify: false);
+    if (sizeBytes > maximumSizeBytes || maximumSize == 0) {
+      onEvict?.call(value);
+      return true;
+    }
     _entries[key] = _SizedEntry<V>(value, sizeBytes);
     _currentSizeBytes += sizeBytes;
     _trim();
@@ -94,10 +106,11 @@ final class SizedLruCache<K extends Object, V extends Object> {
     assert(_currentSizeBytes <= maximumSizeBytes);
   }
 
-  void _remove(K key) {
+  void _remove(K key, {bool notify = true}) {
     final removed = _entries.remove(key);
     if (removed == null) return;
     _currentSizeBytes -= removed.sizeBytes;
+    if (notify) onEvict?.call(removed.value);
   }
 }
 

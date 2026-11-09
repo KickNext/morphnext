@@ -30,4 +30,4 @@ flutter:
   assets:
     - pubspec.yaml
   shaders:
-    - shaders/sdf_morph.frag
+    - shaders/fluid_morph.frag

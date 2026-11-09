@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- Add a choice of engine to `AnimatedMorphIcon`, `MorphIcon` and
+  `precacheMorph`. `MorphEngine.contour`, the existing behaviour, stays the
+  default, so current visuals are unchanged.
+- Add the experimental fluid engine (`MorphEngine.fluid`, `FluidMorphEngine`):
+  - Shapes flow instead of moving: shared parts stay put, new parts grow from
+    the nearest ink. It uses one algorithm for every pair.
+  - Each icon is prepared once and frames are drawn with a fragment shader.
+    Icons at rest are ordinary glyphs.
+  - Looks are part of the engine value (`crisp`, `liquid`, `soft`, or custom
+    `inflate`, `softness` and `shrink`) and can change mid-transition.
+  - Interrupted transitions continue from the visible shape. Changing the
+    engine together with the icon animates with the new engine.
+  - The package now bundles `shaders/fluid_morph.frag`.
+- Add a separate byte budget for fluid icons to `MorphCache`:
+  `maxFieldBytes`, `currentFields` and `currentFieldBytes`. `clear`,
+  `disable` and `reset` cover it too.
+- Add `size` and `applyTextScaling` to `precacheMorph`.
+- Add `MorphSprings.bouncy`.
+- Add a Fluid lab tab and engine, look and spring controls to the example
+  playground.
+
 ## 0.7.2
 
 - Fix morphs blowing up when a spring carries progress below 0, as
