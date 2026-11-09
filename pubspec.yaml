@@ -29,3 +29,5 @@ flutter:
   uses-material-design: true
   assets:
     - pubspec.yaml
+  shaders:
+    - shaders/sdf_morph.frag

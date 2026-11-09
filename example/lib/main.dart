@@ -15,6 +15,7 @@ import 'endless_morph_showcase.dart';
 import 'icon_browser.dart';
 import 'icon_catalog.dart';
 import 'install_block.dart';
+import 'sdf_lab.dart';
 import 'site_chrome.dart';
 import 'studio.dart';
 
@@ -274,6 +275,15 @@ GoRouter _buildRouter({
               path: '/playground',
               name: 'playground',
               builder: (context, state) => const MorphPlaygroundPage(),
+            ),
+          ],
+        ),
+        StatefulShellBranch(
+          routes: <RouteBase>[
+            GoRoute(
+              path: '/sdf-lab',
+              name: 'sdf-lab',
+              builder: (context, state) => const SdfLabPage(),
             ),
           ],
         ),
