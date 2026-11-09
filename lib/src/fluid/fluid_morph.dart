@@ -206,6 +206,56 @@ final class FluidPainter extends CustomPainter {
       old.devicePixelRatio != devicePixelRatio;
 }
 
+/// Paints a settled glyph from its vector outline.
+///
+/// A transition ends on this frame rather than on the font's native glyph:
+/// it matches the shader's final frame, while native text rendering differs
+/// by a fraction of a pixel. The contour engine settles the same way.
+final class FluidGlyphPainter extends CustomPainter {
+  FluidGlyphPainter({
+    required this.path,
+    required this.color,
+    required this.shadows,
+    required this.blendMode,
+  });
+
+  /// The outline in em-box coordinates (0..1 is the icon box).
+  final Path path;
+  final Color color;
+  final List<Shadow> shadows;
+  final BlendMode? blendMode;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final matrix = Float64List(16)
+      ..[0] = size.width
+      ..[5] = size.height
+      ..[10] = 1
+      ..[15] = 1;
+    final scaled = path.transform(matrix);
+    for (final shadow in shadows) {
+      canvas
+        ..save()
+        ..translate(shadow.offset.dx, shadow.offset.dy)
+        ..drawPath(scaled, shadow.toPaint())
+        ..restore();
+    }
+    canvas.drawPath(
+      scaled,
+      Paint()
+        ..color = color
+        ..blendMode = blendMode ?? BlendMode.srcOver,
+    );
+  }
+
+  @override
+  bool shouldRepaint(FluidGlyphPainter old) =>
+      !identical(old.path, path) ||
+      old.color != color ||
+      !listEquals(old.shadows, shadows) ||
+      old.blendMode != blendMode;
+}
+
 typedef _Geometry = (TextDirection, Object, int);
 
 /// The fluid engine behind `AnimatedMorphIcon`.
@@ -265,6 +315,10 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
   var _disableAnimations = false;
   _Geometry? _geometry;
 
+  /// The vector outline a finished transition settled on; null before the
+  /// first transition and after settling without one (native icon then).
+  Path? _settledPath;
+
   @override
   void initState() {
     super.initState();
@@ -291,6 +345,7 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
       if (_settledIcon != widget.icon) unawaited(_retarget(widget.icon));
       return;
     }
+    if (bundleChanged) _settledPath = null;
     if (_disableAnimations) {
       _settle(widget.icon);
     } else if (bundleChanged || geometryChanged) {
@@ -303,6 +358,10 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
     super.didUpdateWidget(oldWidget);
     final geometry = _currentGeometry();
     final geometryChanged = geometry != _geometry;
+    if (geometryChanged &&
+        (geometry.$1 != _geometry?.$1 || geometry.$2 != _geometry?.$2)) {
+      _settledPath = null;
+    }
     _geometry = geometry;
     if (geometryChanged) {
       _restartForGeometry();
@@ -355,13 +414,14 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
   void _restartForGeometry() {
     if (_transitioning) {
       unawaited(_retarget(widget.icon, restart: true));
-    } else {
+    } else if (widget.icon != _settledIcon) {
       _settle(widget.icon);
     }
   }
 
   void _settle(IconData icon) {
     _request++;
+    _settledPath = null;
     _controller
       ..stop()
       ..value = 1;
@@ -514,9 +574,13 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
       return; // A newer target or disposal owns the next frame.
     }
     if (!mounted || request != _request) return;
-    // Settled: release the fields and draw the plain glyph, so icons at rest
-    // cost nothing on the GPU.
-    setState(() => _settle(icon));
+    // Settled: release the fields and keep the target's vector outline, the
+    // exact last frame without the shader's cost at rest.
+    final path = _target?.field.path;
+    setState(() {
+      _settle(icon);
+      _settledPath = path;
+    });
     widget.onEnd?.call();
   }
 
@@ -541,14 +605,26 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
             devicePixelRatio: _devicePixelRatio,
           )
         : null;
+    final settledPath = _settledPath;
+    final CustomPainter? resting =
+        painter == null && !_failed && settledPath != null
+        ? FluidGlyphPainter(
+            path: settledPath,
+            color: style.color,
+            shadows: shadows,
+            blendMode: style.blendMode,
+          )
+        : null;
     return MorphIconFrame(
       from: _fromIcon,
       to: _targetIcon,
       progress: _controller,
       style: style,
       semanticLabel: widget.semanticLabel,
-      canonical: painter == null && !_failed ? _fromIcon : null,
-      painter: painter,
+      canonical: painter == null && resting == null && !_failed
+          ? _fromIcon
+          : null,
+      painter: painter ?? resting,
     );
   }
 }
@@ -717,15 +793,22 @@ final class _FluidControlledIconState extends State<FluidControlledIcon> {
     final shaders = _syncShaders(_shaders, 1 + shadows.length);
     final fields = _fields;
     IconData? canonical;
-    FluidPainter? painter;
+    CustomPainter? painter;
+    CustomPainter outline(FluidFieldHandle handle) => FluidGlyphPainter(
+      path: handle.field.path!,
+      color: style.color,
+      shadows: shadows,
+      blendMode: style.blendMode,
+    );
     if (widget.from == widget.to) {
       canonical = widget.from;
     } else if (fields != null && shaders.length > shadows.length) {
+      // Endpoints use the vector outline, which matches the shader's frames.
       switch (_phase) {
         case _Phase.from:
-          canonical = widget.from;
+          painter = outline(fields[0]);
         case _Phase.to:
-          canonical = widget.to;
+          painter = outline(fields[1]);
         case _Phase.between:
           painter = FluidPainter(
             shaders: shaders,

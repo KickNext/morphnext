@@ -51,12 +51,14 @@ final class ContourMorphEngine extends MorphEngine {
 /// and unrelated shapes. It does not rotate parts: an arrow changes its head
 /// instead of turning around.
 ///
-/// Every effect peaks mid-transition and vanishes at both endpoints, so a
-/// settled icon is exactly the font's glyph. Spring overshoot carries the
-/// shape slightly past its target, as with [ContourMorphEngine].
+/// Every effect peaks mid-transition and vanishes at both endpoints. Spring
+/// overshoot carries the shape slightly past its target, as with
+/// [ContourMorphEngine].
 ///
 /// Each icon is prepared once (not once per pair) and frames are drawn with a
-/// fragment shader. Icons at rest are drawn as ordinary glyphs.
+/// fragment shader. Like the contour engine, a finished transition settles on
+/// the target's vector outline, which matches the last frame exactly; drawing
+/// it needs no shader.
 ///
 /// This engine is experimental: its options and rendering may change in a
 /// minor release before 1.0.

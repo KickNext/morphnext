@@ -9,7 +9,8 @@
   - Shapes flow instead of moving: shared parts stay put, new parts grow from
     the nearest ink. It uses one algorithm for every pair.
   - Each icon is prepared once and frames are drawn with a fragment shader.
-    Icons at rest are ordinary glyphs.
+    A finished transition settles on the target's vector outline, like the
+    contour engine, so settling never jumps and costs no shader at rest.
   - Looks are part of the engine value (`crisp`, `liquid`, `soft`, or custom
     `inflate`, `softness` and `shrink`) and can change mid-transition.
   - Interrupted transitions continue from the visible shape. Changing the

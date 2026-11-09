@@ -1,3 +1,7 @@
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:morphnext/morphnext.dart';
@@ -92,7 +96,7 @@ void main() {
     handle!.release();
   });
 
-  testWidgets('fluid transition is native at rest and shaded in between', (
+  testWidgets('fluid transition starts native and settles on its outline', (
     tester,
   ) async {
     final bundle = fixtureBundle();
@@ -118,7 +122,8 @@ void main() {
 
     await tester.pumpAndSettle();
     expect(_fluidPaint, findsNothing);
-    expect(find.byIcon(testCompositeIcon), findsOneWidget);
+    expect(_settledOutline, findsOneWidget);
+    expect(find.byType(Icon), findsNothing);
     expect(ends, 1);
   });
 
@@ -155,7 +160,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.byIcon(testDiamondWithHoleIcon), findsOneWidget);
+    expect(_settledOutline, findsOneWidget);
     expect(ends, 1);
   });
 
@@ -173,7 +178,7 @@ void main() {
     await tester.pumpWidget(host(testCompositeIcon, MorphEngine.fluid));
     await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
     await tester.pumpAndSettle();
-    expect(find.byIcon(testCompositeIcon), findsOneWidget);
+    expect(_settledOutline, findsOneWidget);
     expect(ends, 1);
 
     await tester.pumpWidget(host(testQuadraticIcon, MorphEngine.contour));
@@ -259,7 +264,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.byIcon(testCompositeIcon), findsOneWidget);
+    expect(_settledOutline, findsOneWidget);
     expect(ends, 1);
   });
 
@@ -340,7 +345,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('controlled fluid morph is native at its endpoints', (
+  testWidgets('controlled fluid morph draws outlines at its endpoints', (
     tester,
   ) async {
     final bundle = fixtureBundle();
@@ -361,11 +366,58 @@ void main() {
     progress.value = 1;
     await tester.pump();
     expect(_fluidPaint, findsNothing);
-    expect(find.byIcon(testCompositeIcon), findsOneWidget);
+    expect(_settledOutline, findsOneWidget);
+    final end = tester.widget<CustomPaint>(_settledOutline).painter!;
 
     progress.value = 0;
     await tester.pump();
-    expect(find.byIcon(testQuadraticIcon), findsOneWidget);
+    expect(_settledOutline, findsOneWidget);
+    expect(
+      tester.widget<CustomPaint>(_settledOutline).painter,
+      isNot(same(end)),
+    );
+  });
+
+  testWidgets('the settled outline continues the last shaded frame', (
+    tester,
+  ) async {
+    await loadTestIconFonts();
+    final bundle = fixtureBundle();
+    const key = ValueKey<String>('handoff');
+    final progress = ValueNotifier<double>(0.9999);
+    await tester.pumpWidget(
+      _host(
+        bundle,
+        RepaintBoundary(
+          key: key,
+          child: SizedBox.square(
+            dimension: 64,
+            child: MorphIcon(
+              from: testQuadraticIcon,
+              to: testSquareWithHoleIcon,
+              progress: _ValueAnimation(progress),
+              size: 64,
+              engine: MorphEngine.fluid,
+            ),
+          ),
+        ),
+      ),
+    );
+    await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+    final shaded = await _alpha(tester, key);
+    progress.value = 1;
+    await tester.pump();
+    expect(_settledOutline, findsOneWidget);
+    final settled = await _alpha(tester, key);
+
+    var inkShaded = 0.0, inkSettled = 0.0, difference = 0.0;
+    for (var i = 0; i < shaded.length; i++) {
+      inkShaded += shaded[i];
+      inkSettled += settled[i];
+      difference += (shaded[i] - settled[i]).abs();
+    }
+    expect(inkSettled / inkShaded, closeTo(1, 0.02));
+    expect(difference / inkShaded, lessThan(0.06));
   });
 
   testWidgets('fluid fields follow MorphCache limits', (tester) async {
@@ -418,8 +470,29 @@ final Finder _fluidPaint = find.byWidgetPredicate(
   (widget) => widget is CustomPaint && widget.painter is FluidPainter,
 );
 
+/// A settled fluid icon: drawn from the target's vector outline.
+final Finder _settledOutline = find.byWidgetPredicate(
+  (widget) => widget is CustomPaint && widget.painter is FluidGlyphPainter,
+);
+
 FluidPainter _painter(WidgetTester tester) =>
     tester.widget<CustomPaint>(_fluidPaint).painter! as FluidPainter;
+
+Future<Uint8List> _alpha(WidgetTester tester, Key key) async {
+  final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(key));
+  return (await tester.runAsync(() async {
+    final image = await boundary.toImage();
+    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    image.dispose();
+    final rgba = data!.buffer.asUint8List(
+      data.offsetInBytes,
+      data.lengthInBytes,
+    );
+    return Uint8List.fromList(<int>[
+      for (var i = 3; i < rgba.length; i += 4) rgba[i],
+    ]);
+  }))!;
+}
 
 Future<void> _pumpUntil(WidgetTester tester, bool Function() condition) async {
   for (var i = 0; i < 400; i++) {

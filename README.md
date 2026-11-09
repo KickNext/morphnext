@@ -72,8 +72,8 @@ The fluid engine's look is part of the engine value: `FluidMorphEngine.crisp`
 (the same as `MorphEngine.fluid`), `liquid` (parts swell slightly so they stay
 connected) or `soft` (edges soften and the glyph briefly shrinks). Build your
 own with `FluidMorphEngine(inflate:, softness:, shrink:)` or `copyWith`. Every
-effect peaks mid-transition and vanishes at the endpoints, so settled icons are
-exact. Overshoot comes from `spring` in both engines; try
+effect peaks mid-transition and vanishes at the endpoints. Overshoot comes from
+`spring` in both engines; try
 `MorphSprings.bouncy`.
 
 The engine in effect when `icon` changes runs that transition, so you can pick
@@ -91,7 +91,9 @@ options of a fluid engine applies to the running transition.
 
 The fluid engine prepares each icon once (not each pair), within the
 [cache](#performance-and-caching) limits, and draws frames with a fragment
-shader that ships with the package. Icons at rest are drawn as ordinary glyphs.
+shader that ships with the package. Like the contour engine, a finished
+transition settles on the target's vector outline, so the last frame and the
+icon at rest match exactly; drawing it at rest needs no shader.
 It is experimental: its options and rendering may change in a minor release
 before 1.0.
 

@@ -36,8 +36,12 @@ int fluidResolution(double size, double devicePixelRatio) {
 /// texture is reference counted: [retain] returns a handle, and the texture is
 /// disposed as soon as the last handle is released.
 final class FluidField {
-  FluidField._(this.size, this.data, this._image)
+  FluidField._(this.size, this.data, this._image, this.path)
     : bounds = _inkBounds(data, size);
+
+  /// The glyph's vector outline in em-box coordinates, or null for a blend of
+  /// several glyphs. Settled icons are drawn from it.
+  final Path? path;
 
   /// Grid resolution (size × size).
   final int size;
@@ -183,10 +187,11 @@ Future<FluidField> buildFluidField(MorphShape shape, int size) async {
   final recorder = ui.PictureRecorder();
   final canvas = Canvas(recorder);
   final scale = size / (1 + 2 * fluidPadding);
+  final path = fluidShapePath(shape);
   canvas
     ..scale(scale)
     ..translate(fluidPadding, fluidPadding)
-    ..drawPath(fluidShapePath(shape), Paint()..color = const Color(0xffffffff));
+    ..drawPath(path, Paint()..color = const Color(0xffffffff));
   final picture = recorder.endRecording();
   final mask = await picture.toImage(size, size);
   picture.dispose();
@@ -209,7 +214,7 @@ Future<FluidField> buildFluidField(MorphShape shape, int size) async {
     ..start();
   final image = await encodeFluidImage(data, size);
   FluidStats.uploadMs.add(watch.elapsedMicroseconds / 1000);
-  return FluidField._(size, data, image);
+  return FluidField._(size, data, image, path);
 }
 
 /// Bakes a weighted mix of fields of equal size into one: the visible shape
@@ -230,7 +235,12 @@ Future<FluidFieldHandle> blendFluidFields(
     }
   }
   FluidStats.snapshots++;
-  return FluidField._(size, data, await encodeFluidImage(data, size)).retain();
+  return FluidField._(
+    size,
+    data,
+    await encodeFluidImage(data, size),
+    null,
+  ).retain();
 }
 
 Float32List _signedDistance((Uint8List, int) message) {
