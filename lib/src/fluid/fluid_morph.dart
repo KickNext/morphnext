@@ -127,7 +127,12 @@ final class FluidPainter extends CustomPainter {
       ..setFloat(i++, engine.inflate)
       ..setFloat(i++, engine.softness)
       ..setFloat(i++, 1 - engine.shrink * b)
-      ..setFloat(i++, fluidPadding)
+      ..setFloat(i++, fields[0].field.pad)
+      ..setFloat(i++, fields[fields.length > 1 ? 1 : 0].field.pad)
+      ..setFloat(
+        i++,
+        fields[fields.length > 2 ? 2 : fields.length - 1].field.pad,
+      )
       ..setFloat(i++, fluidRange)
       ..setFloat(i++, devicePixelRatio)
       ..setFloat(i++, color.r * a)
@@ -163,21 +168,17 @@ final class FluidPainter extends CustomPainter {
     // their poses put them, plus room for inflation, softness, overshoot and
     // anti-aliasing.
     var ink = Rect.zero;
+    var maxPad = fluidPadding;
     for (var f = 0; f < fields.length; f++) {
-      final bounds = p[f].inverse.transformBounds(fields[f].field.bounds);
+      final field = fields[f].field;
+      if (field.pad > maxPad) maxPad = field.pad;
+      final bounds = p[f].inverse.transformBounds(field.bounds);
       ink = f == 0 ? bounds : ink.expandToInclude(bounds);
     }
     final margin = engine.inflate + engine.softness + 0.04 + 2 / size.width;
     final em = ink
         .inflate(margin)
-        .intersect(
-          const Rect.fromLTRB(
-            -fluidPadding,
-            -fluidPadding,
-            1 + fluidPadding,
-            1 + fluidPadding,
-          ),
-        );
+        .intersect(Rect.fromLTRB(-maxPad, -maxPad, 1 + maxPad, 1 + maxPad));
     final rect = Rect.fromLTRB(
       em.left * size.width,
       em.top * size.height,
@@ -217,6 +218,7 @@ final class FluidPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(FluidPainter old) =>
+      old.animation != animation ||
       !listEquals(old.fields, fields) ||
       old.engine != engine ||
       old.color != color ||
@@ -1049,16 +1051,19 @@ Future<void> precacheFluidFields(
             resolution,
             urgent: false,
           ),
-      ]);
-  // Warm identity-pose rigid motion fitting for two-icon precache pairs so
-  // the first transition starts without running the motion search on frame 1.
-  if (handles.length == 2) {
-    fluidMotion(handles[0].field, FluidRigid.identity, handles[1].field);
-    fluidMotion(handles[1].field, FluidRigid.identity, handles[0].field);
-  }
-  // The cache keeps its own reference when the field budget allows.
-  for (final handle in handles) {
-    handle.release();
+      ], cleanUp: (FluidFieldHandle handle) => handle.release());
+  try {
+    // Warm identity-pose rigid motion fitting for two-icon precache pairs so
+    // the first transition starts without running the motion search on frame 1.
+    if (handles.length == 2) {
+      fluidMotion(handles[0].field, FluidRigid.identity, handles[1].field);
+      fluidMotion(handles[1].field, FluidRigid.identity, handles[0].field);
+    }
+  } finally {
+    // The cache keeps its own reference when the field budget allows.
+    for (final handle in handles) {
+      handle.release();
+    }
   }
   await fluidProgram();
 }

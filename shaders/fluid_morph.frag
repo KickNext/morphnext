@@ -13,7 +13,7 @@ uniform float uBell;     // 0 at endpoints, 1 mid-transition
 uniform float uInflate;  // em
 uniform float uSoft;     // em
 uniform float uScale;    // glyph scale (scale dip)
-uniform float uPad;      // field padding around the em box, em
+uniform vec3 uPad;       // field padding around the em box per field, em
 uniform float uRange;    // encoded distance range, em
 uniform float uDpr;      // device pixel ratio
 uniform vec4 uColor;     // premultiplied
@@ -36,17 +36,17 @@ float decode(vec4 c) {
   return (q - 0.5) * 2.0 * uRange;
 }
 
-vec2 uvOf(vec4 rot, vec2 move, vec2 p) {
+vec2 uvOf(vec4 rot, vec2 move, float pad, vec2 p) {
   vec2 q = vec2(dot(rot.xy, p), dot(rot.zw, p)) + move;
-  return (q + uPad) / (1.0 + 2.0 * uPad);
+  return (q + pad) / (1.0 + 2.0 * pad);
 }
 
 // Blended distance at icon-box point p, in em.
 float field(vec2 p) {
-  float d = uWeights.x * decode(texture(uA, uvOf(uRotA, uMoveA, p))) +
-            uWeights.y * decode(texture(uB, uvOf(uRotB, uMoveB, p)));
+  float d = uWeights.x * decode(texture(uA, uvOf(uRotA, uMoveA, uPad.x, p))) +
+            uWeights.y * decode(texture(uB, uvOf(uRotB, uMoveB, uPad.y, p)));
   if (uWeights.z != 0.0) {
-    d += uWeights.z * decode(texture(uC, uvOf(uRotC, uMoveC, p)));
+    d += uWeights.z * decode(texture(uC, uvOf(uRotC, uMoveC, uPad.z, p)));
   }
   return d - uInflate * uBell;
 }

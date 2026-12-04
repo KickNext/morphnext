@@ -39,8 +39,13 @@ int fluidResolution(double size, double devicePixelRatio) {
 /// texture is reference counted: [retain] returns a handle, and the texture is
 /// disposed as soon as the last handle is released.
 final class FluidField {
-  FluidField._(this.size, this.data, this._image, this.path)
-    : bounds = _inkBounds(data, size);
+  FluidField._(
+    this.size,
+    this.data,
+    this._image,
+    this.path, {
+    this.pad = fluidPadding,
+  }) : bounds = _inkBounds(data, size, pad);
 
   /// The glyph's vector outline in em-box coordinates, or null for a blend of
   /// several glyphs. Settled icons are drawn from it.
@@ -48,6 +53,9 @@ final class FluidField {
 
   /// Grid resolution (size × size).
   final int size;
+
+  /// Padding around the em box covered by this field, in em.
+  final double pad;
 
   /// Distances in em, row-major.
   final Float32List data;
@@ -102,7 +110,7 @@ final class FluidFieldHandle {
   }
 }
 
-Rect _inkBounds(Float32List data, int size) {
+Rect _inkBounds(Float32List data, int size, double pad) {
   var minX = size, minY = size, maxX = -1, maxY = -1;
   for (var y = 0; y < size; y++) {
     final row = y * size;
@@ -116,12 +124,12 @@ Rect _inkBounds(Float32List data, int size) {
     }
   }
   if (maxX < 0) return Rect.zero;
-  final em = (1 + 2 * fluidPadding) / size;
+  final em = (1 + 2 * pad) / size;
   return Rect.fromLTRB(
-    minX * em - fluidPadding,
-    minY * em - fluidPadding,
-    (maxX + 1) * em - fluidPadding,
-    (maxY + 1) * em - fluidPadding,
+    minX * em - pad,
+    minY * em - pad,
+    (maxX + 1) * em - pad,
+    (maxY + 1) * em - pad,
   );
 }
 
@@ -209,12 +217,31 @@ Future<ui.Image> encodeFluidImage(Float32List data, int size) =>
 /// finished texture.
 Future<FluidField> buildFluidField(MorphShape shape, int size) async {
   final watch = Stopwatch()..start();
+  var minX = 0.0, minY = 0.0, maxX = 1.0, maxY = 1.0;
   final contours = <Float64List>[
     for (final contour in shape.contours) contour.points,
   ];
+  for (final points in contours) {
+    for (var i = 0; i + 1 < points.length; i += 2) {
+      final x = points[i];
+      final y = points[i + 1];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  final overflow = math.max(
+    0.0,
+    math.max(math.max(-minX, -minY), math.max(maxX - 1.0, maxY - 1.0)),
+  );
+  if (!overflow.isFinite || overflow > 2.0) {
+    throw const FormatException('Glyph outline exceeds supported fluid bounds');
+  }
+  final pad = fluidPadding + overflow;
   final (data, pixels, rasterMs, distanceMs, packMs) = await compute(
     _buildField,
-    (contours, size, shape.fillRule == MorphFillRule.evenOdd),
+    (contours, size, shape.fillRule == MorphFillRule.evenOdd, pad),
   );
   final upload = Stopwatch()..start();
   final image = await _upload(pixels, size);
@@ -222,7 +249,7 @@ Future<FluidField> buildFluidField(MorphShape shape, int size) async {
   FluidStats.transformMs.add(distanceMs);
   FluidStats.uploadMs.add(packMs + upload.elapsedMicroseconds / 1000);
   FluidStats.totalMs.add(watch.elapsedMicroseconds / 1000);
-  return FluidField._(size, data, image, fluidShapePath(shape));
+  return FluidField._(size, data, image, fluidShapePath(shape), pad: pad);
 }
 
 /// Bakes a weighted mix of fields of equal size into one: the visible shape
@@ -236,8 +263,13 @@ Future<FluidFieldHandle> blendFluidFields(
 ]) async {
   final size = fields.first.size;
   assert(fields.every((field) => field.size == size));
+  var pad = fluidPadding;
+  for (final field in fields) {
+    if (field.pad > pad) pad = field.pad;
+  }
+  final samePad = fields.every((field) => field.pad == pad);
   final Float32List data;
-  if (poses == null || poses.every((pose) => pose.isIdentity)) {
+  if (samePad && (poses == null || poses.every((pose) => pose.isIdentity))) {
     data = Float32List(size * size);
     for (var f = 0; f < fields.length; f++) {
       final source = fields[f].data;
@@ -248,17 +280,22 @@ Future<FluidFieldHandle> blendFluidFields(
     }
   } else {
     final transforms = Float64List(fields.length * 4);
+    final sourcePads = Float64List(fields.length);
     for (var f = 0; f < fields.length; f++) {
+      final pose = poses == null ? FluidRigid.identity : poses[f];
       transforms
-        ..[f * 4] = poses[f].angle
-        ..[f * 4 + 1] = poses[f].dx
-        ..[f * 4 + 2] = poses[f].dy
+        ..[f * 4] = pose.angle
+        ..[f * 4 + 1] = pose.dx
+        ..[f * 4 + 2] = pose.dy
         ..[f * 4 + 3] = weights[f];
+      sourcePads[f] = fields[f].pad;
     }
     data = await compute(_blendPosed, (
       <Float32List>[for (final field in fields) field.data],
       transforms,
+      sourcePads,
       size,
+      pad,
     ));
   }
   FluidStats.snapshots++;
@@ -267,12 +304,15 @@ Future<FluidFieldHandle> blendFluidFields(
     data,
     await encodeFluidImage(data, size),
     null,
+    pad: pad,
   ).retain();
 }
 
-Float32List _blendPosed((List<Float32List>, Float64List, int) input) {
-  final (sources, transforms, size) = input;
-  const span = 1 + 2 * fluidPadding;
+Float32List _blendPosed(
+  (List<Float32List>, Float64List, Float64List, int, double) input,
+) {
+  final (sources, transforms, sourcePads, size, targetPad) = input;
+  final span = 1 + 2 * targetPad;
   final data = Float32List(size * size);
   for (var f = 0; f < sources.length; f++) {
     final pose = FluidRigid(
@@ -282,13 +322,20 @@ Float32List _blendPosed((List<Float32List>, Float64List, int) input) {
     );
     final w = transforms[f * 4 + 3];
     final source = sources[f];
+    final sourcePad = sourcePads[f];
     for (var y = 0; y < size; y++) {
-      final ey = -fluidPadding + (y + 0.5) * span / size;
+      final ey = -targetPad + (y + 0.5) * span / size;
       for (var x = 0; x < size; x++) {
-        final ex = -fluidPadding + (x + 0.5) * span / size;
+        final ex = -targetPad + (x + 0.5) * span / size;
         data[y * size + x] +=
             w *
-            sampleFluid(source, size, pose.applyX(ex, ey), pose.applyY(ex, ey));
+            sampleFluid(
+              source,
+              size,
+              pose.applyX(ex, ey),
+              pose.applyY(ex, ey),
+              pad: sourcePad,
+            );
       }
     }
   }
@@ -296,17 +343,17 @@ Float32List _blendPosed((List<Float32List>, Float64List, int) input) {
 }
 
 (Float32List, Uint8List, double, double, double) _buildField(
-  (List<Float64List>, int, bool) input,
+  (List<Float64List>, int, bool, double) input,
 ) {
-  final (contours, n, evenOdd) = input;
+  final (contours, n, evenOdd, pad) = input;
   final watch = Stopwatch()..start();
-  final inside = _insideAtCenters(contours, n, evenOdd: evenOdd);
+  final inside = _insideAtCenters(contours, n, evenOdd: evenOdd, pad: pad);
   final rasterMs = watch.elapsedMicroseconds / 1000;
   watch
     ..reset()
     ..start();
-  final data = _signedDistance(inside, n);
-  _refineNearOutline(contours, inside, n, data);
+  final data = _signedDistance(inside, n, pad: pad);
+  _refineNearOutline(contours, inside, n, data, pad: pad);
   final distanceMs = watch.elapsedMicroseconds / 1000;
   watch
     ..reset()
@@ -321,17 +368,18 @@ Uint8List _insideAtCenters(
   List<Float64List> contours,
   int n, {
   required bool evenOdd,
+  required double pad,
 }) {
-  final scale = n / (1 + 2 * fluidPadding);
+  final scale = n / (1 + 2 * pad);
   final crossings = List<List<double>>.generate(n, (_) => <double>[]);
   for (final contour in contours) {
     final m = contour.length;
     for (var i = 0; i < m; i += 2) {
       final j = i + 2 < m ? i + 2 : 0;
-      final ax = (contour[i] + fluidPadding) * scale;
-      final ay = (contour[i + 1] + fluidPadding) * scale;
-      final bx = (contour[j] + fluidPadding) * scale;
-      final by = (contour[j + 1] + fluidPadding) * scale;
+      final ax = (contour[i] + pad) * scale;
+      final ay = (contour[i + 1] + pad) * scale;
+      final bx = (contour[j] + pad) * scale;
+      final by = (contour[j + 1] + pad) * scale;
       if (ay == by) continue;
       final up = ay < by;
       final yMin = up ? ay : by, yMax = up ? by : ay;
@@ -415,7 +463,7 @@ Uint8List _insideAtCenters(
 /// Signed distance in em (negative inside) from exact distance transforms of
 /// the inside mask; [_refineNearOutline] then makes the band near the outline
 /// exact.
-Float32List _signedDistance(Uint8List inside, int n) {
+Float32List _signedDistance(Uint8List inside, int n, {required double pad}) {
   const inf = 1e20;
   // toInside: squared distance to the nearest inside pixel (0 inside);
   // toOutside: squared distance to the nearest outside pixel (0 outside).
@@ -432,7 +480,7 @@ Float32List _signedDistance(Uint8List inside, int n) {
   final v = Int32List(n);
   _edt2d(toInside, n, f, d, z, v);
   _edt2d(toOutside, n, f, d, z, v);
-  final emPerPixel = (1 + 2 * fluidPadding) / n;
+  final emPerPixel = (1 + 2 * pad) / n;
   final out = Float32List(n * n);
   for (var i = 0; i < out.length; i++) {
     final pixels = inside[i] == 1
@@ -453,20 +501,21 @@ void _refineNearOutline(
   List<Float64List> contours,
   Uint8List inside,
   int n,
-  Float32List data,
-) {
+  Float32List data, {
+  required double pad,
+}) {
   const band = 6.0;
   const bandSq = band * band;
-  final scale = n / (1 + 2 * fluidPadding);
+  final scale = n / (1 + 2 * pad);
   final bestSq = Float32List(n * n)..fillRange(0, n * n, bandSq);
   for (final contour in contours) {
     final m = contour.length;
     for (var i = 0; i < m; i += 2) {
       final j = i + 2 < m ? i + 2 : 0;
-      final ax = (contour[i] + fluidPadding) * scale;
-      final ay = (contour[i + 1] + fluidPadding) * scale;
-      final bx = (contour[j] + fluidPadding) * scale;
-      final by = (contour[j + 1] + fluidPadding) * scale;
+      final ax = (contour[i] + pad) * scale;
+      final ay = (contour[i + 1] + pad) * scale;
+      final bx = (contour[j] + pad) * scale;
+      final by = (contour[j + 1] + pad) * scale;
       final dx = bx - ax, dy = by - ay;
       final lengthSquared = dx * dx + dy * dy;
       final invLengthSquared = lengthSquared == 0 ? 0.0 : 1.0 / lengthSquared;
@@ -495,7 +544,7 @@ void _refineNearOutline(
       }
     }
   }
-  final emPerPixel = (1 + 2 * fluidPadding) / n;
+  final emPerPixel = (1 + 2 * pad) / n;
   for (var i = 0; i < data.length; i++) {
     final dSq = bestSq[i];
     if (dSq < bandSq) {

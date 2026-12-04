@@ -694,6 +694,185 @@ void main() {
     await tester.pumpAndSettle();
     expect(_settledOutline, findsOneWidget);
   });
+
+  testWidgets(
+    'controlled fluid morph repaints when animation instance is replaced',
+    (tester) async {
+      final bundle = fixtureBundle();
+      const key = ValueKey<String>('replaced-animation');
+      Widget buildAt(double t) => _host(
+        bundle,
+        RepaintBoundary(
+          key: key,
+          child: SizedBox.square(
+            dimension: 64,
+            child: MorphIcon(
+              from: testQuadraticIcon,
+              to: testSquareWithHoleIcon,
+              progress: AlwaysStoppedAnimation<double>(t),
+              size: 64,
+              engine: MorphEngine.fluid,
+            ),
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(buildAt(0.2));
+      await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+      final early = await _alpha(tester, key);
+
+      await tester.pumpWidget(buildAt(0.8));
+      await tester.pump();
+      final late = await _alpha(tester, key);
+
+      var diff = 0;
+      for (var i = 0; i < early.length; i++) {
+        diff += (early[i] - late[i]).abs();
+      }
+      expect(diff, greaterThan(0));
+    },
+  );
+
+  testWidgets('precacheMorph releases succeeded fluid fields when one fails', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    late BuildContext context;
+    await tester.pumpWidget(
+      _host(
+        bundle,
+        Builder(
+          builder: (inner) {
+            context = inner;
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+
+    const missingIcon = IconData(0xe000, fontFamily: 'MissingFont');
+    final resolution = fluidResolution(
+      48,
+      MediaQuery.maybeDevicePixelRatioOf(context) ?? 1,
+    );
+    FluidFieldHandle? probe;
+    final acquireFuture = FluidFieldStore.instance
+        .acquire(
+          bundle,
+          testQuadraticIcon,
+          TextDirection.ltr,
+          defaultMorphFontSelection,
+          resolution,
+        )
+        .then((handle) => probe = handle);
+    await _pumpUntil(tester, () => probe != null);
+    await acquireFuture;
+    final image = probe!.image;
+
+    Object? caught;
+    var done = false;
+    final future =
+        precacheMorph(
+          context,
+          from: testQuadraticIcon,
+          to: missingIcon,
+          engine: MorphEngine.fluid,
+          size: 48,
+        ).then<void>(
+          (_) {
+            done = true;
+          },
+          onError: (Object error) {
+            caught = error;
+            done = true;
+          },
+        );
+    await _pumpUntil(tester, () => done);
+    await future;
+    expect(caught, isNotNull);
+
+    MorphCache.clear();
+    probe!.release();
+    expect(MorphCache.currentFields, 0);
+    expect(image.debugDisposed, isTrue);
+  });
+
+  testWidgets(
+    'buildFluidField expands pad for overflowing glyphs without clipping',
+    (tester) async {
+      Float64List rect(double l, double t, double r, double b) =>
+          Float64List.fromList(<double>[l, t, r, t, r, b, l, b]);
+      final wide = MorphShape(<SampledContour>[
+        SampledContour(
+          rect(0.0, 0.25, 1.45, 0.75),
+          signedArea: 0.725,
+          depth: 0,
+          parent: null,
+          isHole: false,
+        ),
+      ]);
+      final field = (await tester.runAsync(() => buildFluidField(wide, 128)))!;
+      final handle = field.retain();
+      addTearDown(handle.release);
+
+      expect(field.pad, greaterThan(fluidPadding));
+      expect(field.pad, closeTo(fluidPadding + 0.45, 1e-9));
+      expect(
+        sampleFluid(field.data, field.size, 1.35, 0.5, pad: field.pad),
+        lessThan(0),
+      );
+      final texel = (1 + 2 * field.pad) / field.size;
+      expect(field.bounds.right, closeTo(1.45, 2 * texel));
+
+      final unit = MorphShape(<SampledContour>[
+        SampledContour(
+          rect(0.2, 0.2, 0.8, 0.8),
+          signedArea: 0.36,
+          depth: 0,
+          parent: null,
+          isHole: false,
+        ),
+      ]);
+      final unitField = (await tester.runAsync(
+        () => buildFluidField(unit, 128),
+      ))!;
+      final unitHandle = unitField.retain();
+      addTearDown(unitHandle.release);
+
+      final blended = (await tester.runAsync(
+        () => blendFluidFields(
+          <FluidField>[field, unitField],
+          <double>[0.9, 0.1],
+        ),
+      ))!;
+      addTearDown(blended.release);
+      expect(blended.field.pad, field.pad);
+      expect(
+        sampleFluid(
+          blended.field.data,
+          blended.field.size,
+          1.35,
+          0.5,
+          pad: blended.field.pad,
+        ),
+        lessThan(0),
+      );
+
+      final extreme = MorphShape(<SampledContour>[
+        SampledContour(
+          rect(0.0, 0.0, 3.5, 1.0),
+          signedArea: 3.5,
+          depth: 0,
+          parent: null,
+          isHole: false,
+        ),
+      ]);
+      await expectLater(
+        buildFluidField(extreme, 64),
+        throwsA(isA<FormatException>()),
+      );
+    },
+  );
 }
 
 final Finder _fluidPaint = find.byWidgetPredicate(

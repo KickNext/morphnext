@@ -106,10 +106,16 @@ final class FluidMotion {
 
 /// Bilinear sample of a field grid of [size]² at em coordinates [x], [y];
 /// beyond the grid the border value continues, as with a clamped texture.
-double sampleFluid(Float32List data, int size, double x, double y) {
-  const span = 1 + 2 * fluidPadding;
-  var tx = (x + fluidPadding) / span * size - 0.5;
-  var ty = (y + fluidPadding) / span * size - 0.5;
+double sampleFluid(
+  Float32List data,
+  int size,
+  double x,
+  double y, {
+  double pad = fluidPadding,
+}) {
+  final span = 1 + 2 * pad;
+  var tx = (x + pad) / span * size - 0.5;
+  var ty = (y + pad) / span * size - 0.5;
   final last = size - 1.0;
   if (tx < 0) {
     tx = 0;
@@ -159,7 +165,13 @@ Float32List _downsample(FluidField field) {
     final ey = -fluidPadding + (y + 0.5) * span / n;
     for (var x = 0; x < n; x++) {
       final ex = -fluidPadding + (x + 0.5) * span / n;
-      out[y * n + x] = sampleFluid(field.data, field.size, ex, ey);
+      out[y * n + x] = sampleFluid(
+        field.data,
+        field.size,
+        ex,
+        ey,
+        pad: field.pad,
+      );
     }
   }
   return out;
