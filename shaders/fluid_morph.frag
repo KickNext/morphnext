@@ -57,26 +57,28 @@ void main() {
   // One device pixel, in em.
   float emPerPixel = 1.0 / (uSize.x * uScale * uDpr);
   float d = field(p);
-  float width = 1.0 + uSoft * uSize.x * uDpr * uBell;
+  float softBell = uBell * uBell;
+  float width = 1.0 + uSoft * uSize.x * uDpr * softBell;
   // Each field changes by at most one em per em (a little more after
   // bilinear filtering; poses are rigid), so the blend's slope is bounded by
   // its weights.
   // Pixels farther from the edge than that bound allows are fully in or out
-  // and skip the gradient's extra texture reads.
+  // and skip the gradient's extra texture reads. Avoid an early return in
+  // main() alongside texture samplers for Windows HLSL/ANGLE compatibility.
   float wsum = abs(uWeights.x) + abs(uWeights.y) + abs(uWeights.z);
   float gmax = max(0.2, 1.5 * wsum) * emPerPixel;
   if (abs(d) > gmax * (0.5 * width + 1.0)) {
     fragColor = d > 0.0 ? vec4(0.0) : uColor;
-    return;
+  } else {
+    // Gradient of the blended field per device pixel (forward differences;
+    // derivatives are not available in SkSL). A blend of distance fields is
+    // not a distance field; normalising keeps edges crisp and stops flat
+    // regions from smearing into a glow.
+    float gx = field(p + vec2(emPerPixel, 0.0)) - d;
+    float gy = field(p + vec2(0.0, emPerPixel)) - d;
+    float g = max(0.2 * emPerPixel, length(vec2(gx, gy)));
+    float px = d / g;
+    float alpha = clamp(0.5 - px / width, 0.0, 1.0);
+    fragColor = uColor * alpha;
   }
-  // Gradient of the blended field per device pixel (forward differences;
-  // derivatives are not available in SkSL). A blend of distance fields is
-  // not a distance field; normalising keeps edges crisp and stops flat
-  // regions from smearing into a glow.
-  float gx = field(p + vec2(emPerPixel, 0.0)) - d;
-  float gy = field(p + vec2(0.0, emPerPixel)) - d;
-  float g = max(0.2 * emPerPixel, length(vec2(gx, gy)));
-  float px = d / g;
-  float alpha = clamp(0.5 - px / width, 0.0, 1.0);
-  fragColor = uColor * alpha;
 }

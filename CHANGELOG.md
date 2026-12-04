@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 - Add a choice of engine to `AnimatedMorphIcon`, `MorphIcon` and
   `precacheMorph`. `MorphEngine.contour`, the existing behaviour, stays the
@@ -26,8 +26,8 @@
   `disable` and `reset` cover it too.
 - Add `size` and `applyTextScaling` to `precacheMorph`.
 - Add `MorphSprings.bouncy`.
-- Add a Fluid lab tab and engine, look and spring controls to the example
-  playground.
+- Add an Engines showcase tab and side-by-side comparison, fluid look tuners,
+  and spring controls to the example studio.
 
 ## 0.7.2
 

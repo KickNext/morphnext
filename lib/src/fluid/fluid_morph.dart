@@ -539,60 +539,150 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
     _pendingVelocity = velocity;
 
     final acquired = <FluidFieldHandle>[];
+    final pendingHandles = <Future<FluidFieldHandle>>[];
     void releaseAcquired() {
       for (final handle in acquired) {
         handle.release();
       }
+      acquired.clear();
+      for (final future in pendingHandles) {
+        future.then((handle) => handle.release(), onError: (Object _) {});
+      }
+      pendingHandles.clear();
     }
 
     try {
-      await fluidProgram();
+      if (_programError != null) {
+        await fluidProgram();
+      }
+      final programFuture = fluidProgram();
+      final nextFuture = _acquire(icon);
+      pendingHandles.add(nextFuture);
+
       late List<FluidFieldHandle> prefix;
       late List<double> weights;
       late List<FluidRigid> poses;
+      late FluidFieldHandle next;
+      late FluidField source;
+
       if (!continues) {
-        // Start from the glyph on screen.
-        prefix = <FluidFieldHandle>[await _acquire(visible)];
+        // Start from the glyph on screen: load both endpoints and the shader
+        // concurrently so a cold transition never pays two serial waits.
+        final fromFuture = _acquire(visible);
+        pendingHandles.add(fromFuture);
+        final results = await Future.wait<Object>(<Future<Object>>[
+          programFuture,
+          fromFuture,
+          nextFuture,
+        ]);
+        pendingHandles.clear();
+        final fromHandle = results[1] as FluidFieldHandle;
+        next = results[2] as FluidFieldHandle;
+        prefix = <FluidFieldHandle>[fromHandle];
+        acquired
+          ..add(fromHandle)
+          ..add(next);
         weights = const <double>[1];
         poses = <FluidRigid>[visiblePose];
-      } else if (previousPrefix.length == 1) {
-        // First interruption: keep both fields; the shader mixes three.
-        final p = _progress(s);
-        prefix = <FluidFieldHandle>[
-          previousPrefix.first.field.retain(),
-          previousTarget.field.retain(),
-        ];
-        weights = <double>[1 - p, p];
-        poses = previousPoses;
+        source = fromHandle.field;
       } else {
-        // Interrupted again before settling: bake the visible mix once.
-        prefix = <FluidFieldHandle>[
-          await blendFluidFields(
-            <FluidField>[
-              for (final handle in previousPrefix) handle.field,
-              previousTarget.field,
-            ],
-            previousWeights,
-            previousPoses,
-          ),
+        Future<FluidFieldHandle>? bakedFuture;
+        if (previousPrefix.length == 1) {
+          // First interruption: keep both fields; the shader mixes three.
+          final p = _progress(s);
+          prefix = <FluidFieldHandle>[
+            previousPrefix.first.field.retain(),
+            previousTarget.field.retain(),
+          ];
+          acquired.addAll(prefix);
+          weights = <double>[1 - p, p];
+          poses = previousPoses;
+        } else {
+          // Interrupted again before settling: collapse identical (field, pose)
+          // terms first (so rapid back-and-forth toggles between two icons
+          // reuse their two fields without allocating a snapshot texture).
+          final activeFields = <FluidField>[
+            for (final handle in previousPrefix) handle.field,
+            previousTarget.field,
+          ];
+          final mergedFields = <FluidField>[];
+          final mergedWeights = <double>[];
+          final mergedPoses = <FluidRigid>[];
+          for (var i = 0; i < activeFields.length; i++) {
+            final field = activeFields[i];
+            final weight = previousWeights[i];
+            final pose = previousPoses[i];
+            var found = -1;
+            for (var j = 0; j < mergedFields.length; j++) {
+              if (identical(mergedFields[j], field) && mergedPoses[j] == pose) {
+                found = j;
+                break;
+              }
+            }
+            if (found >= 0) {
+              mergedWeights[found] += weight;
+            } else {
+              mergedFields.add(field);
+              mergedWeights.add(weight);
+              mergedPoses.add(pose);
+            }
+          }
+          final compactFields = <FluidField>[];
+          final compactWeights = <double>[];
+          final compactPoses = <FluidRigid>[];
+          for (var i = 0; i < mergedFields.length; i++) {
+            if (mergedWeights[i].abs() < 1e-4) continue;
+            compactFields.add(mergedFields[i]);
+            compactWeights.add(mergedWeights[i]);
+            compactPoses.add(mergedPoses[i]);
+          }
+          if (compactFields.isNotEmpty && compactFields.length <= 2) {
+            prefix = <FluidFieldHandle>[
+              for (final field in compactFields) field.retain(),
+            ];
+            acquired.addAll(prefix);
+            weights = compactWeights;
+            poses = compactPoses;
+          } else {
+            // Three distinct shapes/poses in flight at once: bake in parallel.
+            bakedFuture = blendFluidFields(
+              activeFields,
+              previousWeights,
+              previousPoses,
+            );
+            pendingHandles.add(bakedFuture);
+            weights = const <double>[1];
+            poses = <FluidRigid>[FluidRigid.identity];
+          }
+        }
+        Future<FluidFieldHandle>? visibleFuture;
+        if (!visibleIsTarget) {
+          visibleFuture = _acquire(visible);
+          pendingHandles.add(visibleFuture);
+        }
+        final waits = <Future<Object>>[
+          programFuture,
+          nextFuture,
+          ?bakedFuture,
+          ?visibleFuture,
         ];
-        weights = const <double>[1];
-        poses = <FluidRigid>[FluidRigid.identity];
-      }
-      acquired.addAll(prefix);
-      final next = await _acquire(icon);
-      acquired.add(next);
-      // The turn or slide, if any, that carries the glyph on screen onto the
-      // new one; the visible mix is closest to that glyph.
-      final FluidField source;
-      if (!continues) {
-        source = prefix.first.field;
-      } else if (visibleIsTarget) {
-        source = previousTarget.field;
-      } else {
-        final handle = await _acquire(visible);
-        acquired.add(handle);
-        source = handle.field;
+        final results = await Future.wait<Object>(waits);
+        pendingHandles.clear();
+        var cursor = 1;
+        next = results[cursor++] as FluidFieldHandle;
+        acquired.add(next);
+        if (bakedFuture != null) {
+          final baked = results[cursor++] as FluidFieldHandle;
+          prefix = <FluidFieldHandle>[baked];
+          acquired.add(baked);
+        }
+        if (visibleFuture != null) {
+          final visibleHandle = results[cursor++] as FluidFieldHandle;
+          acquired.add(visibleHandle);
+          source = visibleHandle.field;
+        } else {
+          source = previousTarget.field;
+        }
       }
       final motion = fluidMotion(source, visiblePose, next.field);
       if (!mounted || request != _request) {
@@ -960,6 +1050,12 @@ Future<void> precacheFluidFields(
             urgent: false,
           ),
       ]);
+  // Warm identity-pose rigid motion fitting for two-icon precache pairs so
+  // the first transition starts without running the motion search on frame 1.
+  if (handles.length == 2) {
+    fluidMotion(handles[0].field, FluidRigid.identity, handles[1].field);
+    fluidMotion(handles[1].field, FluidRigid.identity, handles[0].field);
+  }
   // The cache keeps its own reference when the field budget allows.
   for (final handle in handles) {
     handle.release();

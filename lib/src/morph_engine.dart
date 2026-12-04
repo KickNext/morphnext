@@ -48,8 +48,9 @@ final class ContourMorphEngine extends MorphEngine {
 /// nearest existing ink, and removed parts recede into it.
 ///
 /// Best for state variants (on ↔ off, outlined ↔ filled, unlocked ↔ locked)
-/// and unrelated shapes. It does not rotate parts: an arrow changes its head
-/// instead of turning around.
+/// and unrelated shapes. When one glyph is a turned or moved copy of the other
+/// (such as add ↔ close, arrows, or chevrons), it turns or slides into place
+/// instead.
 ///
 /// Every effect peaks mid-transition and vanishes at both endpoints. Spring
 /// overshoot carries the shape slightly past its target, as with

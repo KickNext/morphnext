@@ -10,6 +10,7 @@ import 'package:morphnext/src/fluid/fluid_field.dart';
 import 'package:morphnext/src/fluid/fluid_morph.dart';
 import 'package:morphnext/src/fluid/fluid_motion.dart';
 import 'package:morphnext/src/font/font_selection.dart';
+import 'package:morphnext/src/geometry/shape.dart';
 import 'package:morphnext/src/morph_repository.dart';
 import 'package:morphnext/src/rendering/morph_painter.dart';
 
@@ -588,6 +589,110 @@ void main() {
     await precache();
     expect(MorphCache.currentFields, 0);
     expect(MorphCache.maxFieldBytes, 0);
+  });
+
+  testWidgets('buildFluidField preserves holes under evenOdd fill rule', (
+    tester,
+  ) async {
+    // Outer and inner squares wind in the same direction; only even-odd keeps
+    // the centre hollow.
+    Float64List square(double a, double b) =>
+        Float64List.fromList(<double>[a, a, b, a, b, b, a, b]);
+    final shape = MorphShape(<SampledContour>[
+      SampledContour(
+        square(0.1, 0.9),
+        signedArea: 0.64,
+        depth: 0,
+        parent: null,
+        isHole: false,
+      ),
+      SampledContour(
+        square(0.35, 0.65),
+        signedArea: 0.09,
+        depth: 1,
+        parent: 0,
+        isHole: true,
+      ),
+    ], fillRule: MorphFillRule.evenOdd);
+    final field = (await tester.runAsync(() => buildFluidField(shape, 128)))!;
+    final handle = field.retain();
+    addTearDown(handle.release);
+    // Centre (0.5, 0.5) must be outside ink (> 0), while ring (0.2, 0.5) is ink (< 0).
+    expect(sampleFluid(field.data, field.size, 0.5, 0.5), greaterThan(0));
+    expect(sampleFluid(field.data, field.size, 0.2, 0.5), lessThan(0));
+  });
+
+  testWidgets('rapid back-and-forth two-icon toggle creates zero snapshots', (
+    tester,
+  ) async {
+    FluidStats.reset();
+    final bundle = fixtureBundle();
+    Widget host(IconData icon) => _host(
+      bundle,
+      AnimatedMorphIcon(icon: icon, engine: MorphEngine.fluid, size: 48),
+    );
+
+    await tester.pumpWidget(host(testQuadraticIcon));
+    await tester.pumpWidget(host(testCompositeIcon));
+    await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 25));
+      await tester.pumpWidget(
+        host(i.isEven ? testQuadraticIcon : testCompositeIcon),
+      );
+      await tester.pump(const Duration(milliseconds: 5));
+    }
+    await tester.pumpAndSettle();
+
+    expect(FluidStats.snapshots, 0);
+    expect(_settledOutline, findsOneWidget);
+  });
+
+  testWidgets('fluidMotion caches identity-pose lookups for the same fields', (
+    tester,
+  ) async {
+    Future<FluidField> loadField(IconData icon) async {
+      FluidFieldHandle? handle;
+      final future = FluidFieldStore.instance
+          .acquire(
+            fixtureBundle(),
+            icon,
+            TextDirection.ltr,
+            defaultMorphFontSelection,
+            128,
+          )
+          .then((value) => handle = value);
+      await _pumpUntil(tester, () => handle != null);
+      await future;
+      addTearDown(handle!.release);
+      return handle!.field;
+    }
+
+    final chevron = await loadField(testChevronIcon);
+    final turned = await loadField(testRotatedChevronIcon);
+    final first = fluidMotion(chevron, FluidRigid.identity, turned);
+    final second = fluidMotion(chevron, FluidRigid.identity, turned);
+    expect(first, isNotNull);
+    expect(identical(first, second), isTrue);
+  });
+
+  testWidgets('cold fluid transition starts both endpoint builds immediately', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    Widget host(IconData icon) => _host(
+      bundle,
+      AnimatedMorphIcon(icon: icon, engine: MorphEngine.fluid, size: 48),
+    );
+
+    await tester.pumpWidget(host(testQuadraticIcon));
+    await tester.pumpWidget(host(testCompositeIcon));
+    // Both endpoints are queued/running concurrently on frame 0 without
+    // waiting for sequential post-frame rounds.
+    expect(FluidFieldStore.instance.pending, greaterThanOrEqualTo(2));
+    await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    expect(_settledOutline, findsOneWidget);
   });
 }
 

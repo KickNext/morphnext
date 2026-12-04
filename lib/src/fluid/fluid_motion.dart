@@ -134,10 +134,19 @@ double sampleFluid(Float32List data, int size, double x, double y) {
 }
 
 const int _signatureSize = 48;
+const int _coarseGrid = 16;
 const int _grid = 40;
+const int _maxCachedMotionsPerField = 32;
 
 /// Small copies of glyph fields for matching shapes, made once per field.
 final Expando<Float32List> _signatures = Expando<Float32List>('fluidSignature');
+
+/// GC-safe cache of identity-pose motions per source field, so repeated
+/// transitions between cached glyphs skip re-evaluating the 40×40 grid.
+final Expando<List<(WeakReference<FluidField>, FluidMotion?)>>
+_identityMotions = Expando<List<(WeakReference<FluidField>, FluidMotion?)>>(
+  'fluidIdentityMotions',
+);
 
 Float32List _signatureOf(FluidField field) =>
     _signatures[field] ??= _downsample(field);
@@ -156,6 +165,34 @@ Float32List _downsample(FluidField field) {
   return out;
 }
 
+double _sampleSig(Float32List data, double x, double y) {
+  const n = _signatureSize;
+  const scale = n / (1 + 2 * fluidPadding);
+  const last = n - 1.0;
+  var tx = (x + fluidPadding) * scale - 0.5;
+  var ty = (y + fluidPadding) * scale - 0.5;
+  if (tx < 0) {
+    tx = 0;
+  } else if (tx > last) {
+    tx = last;
+  }
+  if (ty < 0) {
+    ty = 0;
+  } else if (ty > last) {
+    ty = last;
+  }
+  var x0 = tx.floor();
+  var y0 = ty.floor();
+  if (x0 > n - 2) x0 = n - 2;
+  if (y0 > n - 2) y0 = n - 2;
+  final fx = tx - x0;
+  final fy = ty - y0;
+  final i = y0 * n + x0;
+  final top = data[i] + (data[i + 1] - data[i]) * fx;
+  final bottom = data[i + n] + (data[i + n + 1] - data[i + n]) * fx;
+  return top + (bottom - top) * fy;
+}
+
 /// Finds a turn or slide that carries the glyph [from], drawn through
 /// [fromPose], onto the glyph [to], or null when moving explains the change
 /// no better than staying in place.
@@ -164,16 +201,59 @@ Float32List _downsample(FluidField field) {
 /// is already half turned can finish its turn) and either stay centred or
 /// slide onto the target's centre. The fit is the overlap of the moved ink
 /// with the target ink (intersection over union). Among fits as good as the
-/// best, the smallest movement wins; a half turn goes clockwise. A movement is used only when the moved
-/// glyph covers most of the target and fits clearly better than staying; a
-/// glyph that is already turned or moved (an interrupted transition) may move
-/// on whenever that fits better, so it can finish or undo its turn.
+/// best, the smallest movement wins; a half turn goes clockwise. A movement is
+/// used only when the moved glyph covers most of the target and fits clearly
+/// better than staying; a glyph that is already turned or moved (an
+/// interrupted transition) may move on whenever that fits better, so it can
+/// finish or undo its turn.
 FluidMotion? fluidMotion(
   FluidField from,
   FluidRigid fromPose,
   FluidField to, {
   double minimumFit = 0.6,
   double minimumGain = 0.12,
+}) {
+  final cacheable =
+      fromPose.isIdentity && minimumFit == 0.6 && minimumGain == 0.12;
+  if (cacheable) {
+    if (identical(from, to)) return null;
+    final entries = _identityMotions[from];
+    if (entries != null) {
+      for (var i = entries.length - 1; i >= 0; i--) {
+        final target = entries[i].$1.target;
+        if (target == null) {
+          entries.removeAt(i);
+        } else if (identical(target, to)) {
+          return entries[i].$2;
+        }
+      }
+    }
+  }
+
+  final computed = _computeFluidMotion(
+    from,
+    fromPose,
+    to,
+    minimumFit: minimumFit,
+    minimumGain: minimumGain,
+  );
+  if (cacheable) {
+    final entries = _identityMotions[from] ??=
+        <(WeakReference<FluidField>, FluidMotion?)>[];
+    if (entries.length >= _maxCachedMotionsPerField) {
+      entries.removeAt(0);
+    }
+    entries.add((WeakReference<FluidField>(to), computed));
+  }
+  return computed;
+}
+
+FluidMotion? _computeFluidMotion(
+  FluidField from,
+  FluidRigid fromPose,
+  FluidField to, {
+  required double minimumFit,
+  required double minimumGain,
 }) {
   final source = _signatureOf(from);
   final target = _signatureOf(to);
@@ -188,14 +268,14 @@ FluidMotion? fluidMotion(
     final y = (k ~/ _grid + 0.5) / _grid;
     xs[k] = x;
     ys[k] = y;
-    if (sampleFluid(target, _signatureSize, x, y) < 0) {
+    if (_sampleSig(target, x, y) < 0) {
       inTarget[k] = 1;
       targetCount++;
       tx += x;
       ty += y;
     }
     final gx = fromPose.applyX(x, y), gy = fromPose.applyY(x, y);
-    if (sampleFluid(source, _signatureSize, gx, gy) < 0) {
+    if (_sampleSig(source, gx, gy) < 0) {
       sourceCount++;
       sx += x;
       sy += y;
@@ -205,40 +285,76 @@ FluidMotion? fluidMotion(
   final center = Offset(sx / sourceCount, sy / sourceCount);
   final toward = Offset(tx / targetCount, ty / targetCount) - center;
 
-  double fit(FluidMotion motion) {
+  const coarsePoints = _coarseGrid * _coarseGrid;
+  final cxs = Float64List(coarsePoints);
+  final cys = Float64List(coarsePoints);
+  final cInTarget = Uint8List(coarsePoints);
+  for (var k = 0; k < coarsePoints; k++) {
+    final x = (k % _coarseGrid + 0.5) / _coarseGrid;
+    final y = (k ~/ _coarseGrid + 0.5) / _coarseGrid;
+    cxs[k] = x;
+    cys[k] = y;
+    if (_sampleSig(target, x, y) < 0) {
+      cInTarget[k] = 1;
+    }
+  }
+
+  double fitOn(
+    FluidMotion motion,
+    Float64List gridX,
+    Float64List gridY,
+    Uint8List wantedMask,
+  ) {
     // A target point shows the source glyph at fromPose(motion⁻¹(q)).
     final back = fromPose.after(motion.at(1).inverse);
+    final cos = back.cos, sin = back.sin, dx = back.dx, dy = back.dy;
     var both = 0, either = 0;
-    for (var k = 0; k < points; k++) {
-      final x = xs[k], y = ys[k];
+    for (var k = 0; k < wantedMask.length; k++) {
+      final x = gridX[k], y = gridY[k];
       final inside =
-          sampleFluid(
-            source,
-            _signatureSize,
-            back.applyX(x, y),
-            back.applyY(x, y),
-          ) <
+          _sampleSig(source, cos * x - sin * y + dx, sin * x + cos * y + dy) <
           0;
-      final wanted = inTarget[k] == 1;
+      final wanted = wantedMask[k] == 1;
       if (inside && wanted) both++;
       if (inside || wanted) either++;
     }
     return either == 0 ? 0 : both / either;
   }
 
-  final still = fit(FluidMotion(0, center, Offset.zero));
-  final candidates = <(double, FluidMotion)>[];
+  final shifts = toward.dx * toward.dx + toward.dy * toward.dy < 2e-4
+      ? const <Offset>[Offset.zero]
+      : <Offset>[Offset.zero, toward];
+
+  // Coarse 16×16 pass prunes clearly non-matching angles before the exact
+  // 40×40 pass evaluates the surviving candidates.
+  final coarse = <(double, FluidMotion)>[];
+  var coarseTop = fitOn(
+    FluidMotion(0, center, Offset.zero),
+    cxs,
+    cys,
+    cInTarget,
+  );
   for (var step = -12; step <= 12; step++) {
     final angle = step * math.pi / 12 + fromPose.angle;
-    for (final shift in <Offset>[Offset.zero, toward]) {
+    for (final shift in shifts) {
       final motion = FluidMotion(angle, center, shift);
-      candidates.add((fit(motion), motion));
+      final score = fitOn(motion, cxs, cys, cInTarget);
+      if (score > coarseTop) coarseTop = score;
+      coarse.add((score, motion));
     }
   }
+
+  final still = fitOn(FluidMotion(0, center, Offset.zero), xs, ys, inTarget);
+  final coarseCutoff = coarseTop - 0.15;
+  final candidates = <(double, FluidMotion)>[];
   var top = still;
-  for (final (score, _) in candidates) {
+  for (final (coarseScore, motion) in coarse) {
+    if (coarseScore < coarseCutoff) continue;
+    final score = fitOn(motion, xs, ys, inTarget);
     if (score > top) top = score;
+    candidates.add((score, motion));
   }
+
   (double, FluidMotion)? best;
   for (final candidate in candidates) {
     if (candidate.$1 < top - 0.02) continue;

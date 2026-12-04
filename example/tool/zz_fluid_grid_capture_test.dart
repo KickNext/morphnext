@@ -5,11 +5,13 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:morphnext/morphnext.dart';
+// ignore: implementation_imports
 import 'package:morphnext/src/fluid/fluid_field.dart' show FluidFieldStore;
 import 'package:morphnext_example/icon_catalog.dart';
 

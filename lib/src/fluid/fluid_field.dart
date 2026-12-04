@@ -23,11 +23,13 @@ const double fluidPadding = 0.125;
 const double fluidRange = 0.25;
 
 /// Field resolution for an icon of [size] logical pixels at
-/// [devicePixelRatio]: at least one field texel per device pixel.
+/// [devicePixelRatio]. Because the 16-bit distance field stores exact
+/// sub-texel distances near the outline, 256×256 stays crisp well past 384 px
+/// while costing a quarter as much CPU, upload time, and VRAM as 512×512.
 int fluidResolution(double size, double devicePixelRatio) {
   final needed = (1 + 2 * fluidPadding) * size * devicePixelRatio;
   if (needed <= 128) return 128;
-  if (needed <= 256) return 256;
+  if (needed <= 480) return 256;
   return 512;
 }
 
@@ -212,7 +214,7 @@ Future<FluidField> buildFluidField(MorphShape shape, int size) async {
   ];
   final (data, pixels, rasterMs, distanceMs, packMs) = await compute(
     _buildField,
-    (contours, size),
+    (contours, size, shape.fillRule == MorphFillRule.evenOdd),
   );
   final upload = Stopwatch()..start();
   final image = await _upload(pixels, size);
@@ -294,11 +296,11 @@ Float32List _blendPosed((List<Float32List>, Float64List, int) input) {
 }
 
 (Float32List, Uint8List, double, double, double) _buildField(
-  (List<Float64List>, int) input,
+  (List<Float64List>, int, bool) input,
 ) {
-  final (contours, n) = input;
+  final (contours, n, evenOdd) = input;
   final watch = Stopwatch()..start();
-  final inside = _insideAtCenters(contours, n);
+  final inside = _insideAtCenters(contours, n, evenOdd: evenOdd);
   final rasterMs = watch.elapsedMicroseconds / 1000;
   watch
     ..reset()
@@ -313,9 +315,13 @@ Float32List _blendPosed((List<Float32List>, Float64List, int) input) {
   return (data, pixels, rasterMs, distanceMs, watch.elapsedMicroseconds / 1000);
 }
 
-/// Whether each grid pixel's centre lies inside the glyph (non-zero winding),
-/// by scanline crossings at pixel-centre rows.
-Uint8List _insideAtCenters(List<Float64List> contours, int n) {
+/// Whether each grid pixel's centre lies inside the glyph (honouring
+/// [evenOdd] or non-zero winding), by scanline crossings at pixel-centre rows.
+Uint8List _insideAtCenters(
+  List<Float64List> contours,
+  int n, {
+  required bool evenOdd,
+}) {
   final scale = n / (1 + 2 * fluidPadding);
   final crossings = List<List<double>>.generate(n, (_) => <double>[]);
   for (final contour in contours) {
@@ -333,32 +339,71 @@ Uint8List _insideAtCenters(List<Float64List> contours, int n) {
       final first = math.max(0, (yMin - 0.5).ceil());
       final last = math.min(n - 1, (yMax - 0.5).ceil() - 1);
       final slope = (bx - ax) / (by - ay);
-      for (var y = first; y <= last; y++) {
-        final row = crossings[y];
-        row
-          ..add(ax + (y + 0.5 - ay) * slope)
-          ..add(up ? 1 : -1);
+      if (evenOdd) {
+        for (var y = first; y <= last; y++) {
+          crossings[y].add(ax + (y + 0.5 - ay) * slope);
+        }
+      } else {
+        final dir = up ? 1.0 : -1.0;
+        for (var y = first; y <= last; y++) {
+          crossings[y]
+            ..add(ax + (y + 0.5 - ay) * slope)
+            ..add(dir);
+        }
       }
     }
   }
   final inside = Uint8List(n * n);
-  final order = <int>[];
+  if (evenOdd) {
+    for (var y = 0; y < n; y++) {
+      final row = crossings[y];
+      final count = row.length;
+      if (count < 2) continue;
+      // In-place insertion sort: scanlines usually have 2–8 crossings.
+      for (var i = 1; i < count; i++) {
+        final x = row[i];
+        var j = i - 1;
+        while (j >= 0 && row[j] > x) {
+          row[j + 1] = row[j];
+          j--;
+        }
+        row[j + 1] = x;
+      }
+      final base = y * n;
+      for (var k = 0; k + 1 < count; k += 2) {
+        final from = math.max(0, (row[k] - 0.5).ceil());
+        final to = math.min(n, (row[k + 1] - 0.5).ceil());
+        for (var x = from; x < to; x++) {
+          inside[base + x] = 1;
+        }
+      }
+    }
+    return inside;
+  }
   for (var y = 0; y < n; y++) {
     final row = crossings[y];
     final count = row.length ~/ 2;
     if (count == 0) continue;
-    order
-      ..clear()
-      ..addAll(List<int>.generate(count, (k) => k))
-      ..sort((a, b) => row[2 * a].compareTo(row[2 * b]));
+    // In-place insertion sort of (x, dir) pairs without per-row allocations.
+    for (var i = 1; i < count; i++) {
+      final x = row[2 * i];
+      final d = row[2 * i + 1];
+      var j = i - 1;
+      while (j >= 0 && row[2 * j] > x) {
+        row[2 * (j + 1)] = row[2 * j];
+        row[2 * (j + 1) + 1] = row[2 * j + 1];
+        j--;
+      }
+      row[2 * (j + 1)] = x;
+      row[2 * (j + 1) + 1] = d;
+    }
     var winding = 0;
+    final base = y * n;
     for (var k = 0; k < count; k++) {
-      final c = order[k];
-      winding += row[2 * c + 1].toInt();
+      winding += row[2 * k + 1].toInt();
       if (winding == 0 || k + 1 == count) continue;
-      final from = math.max(0, (row[2 * c] - 0.5).ceil());
-      final to = math.min(n, (row[2 * order[k + 1]] - 0.5).ceil());
-      final base = y * n;
+      final from = math.max(0, (row[2 * k] - 0.5).ceil());
+      final to = math.min(n, (row[2 * (k + 1)] - 0.5).ceil());
       for (var x = from; x < to; x++) {
         inside[base + x] = 1;
       }
@@ -410,9 +455,10 @@ void _refineNearOutline(
   int n,
   Float32List data,
 ) {
-  const band = 8.0;
+  const band = 6.0;
+  const bandSq = band * band;
   final scale = n / (1 + 2 * fluidPadding);
-  final best = Float32List(n * n)..fillRange(0, n * n, band);
+  final bestSq = Float32List(n * n)..fillRange(0, n * n, bandSq);
   for (final contour in contours) {
     final m = contour.length;
     for (var i = 0; i < m; i += 2) {
@@ -423,6 +469,7 @@ void _refineNearOutline(
       final by = (contour[j + 1] + fluidPadding) * scale;
       final dx = bx - ax, dy = by - ay;
       final lengthSquared = dx * dx + dy * dy;
+      final invLengthSquared = lengthSquared == 0 ? 0.0 : 1.0 / lengthSquared;
       final x0 = math.max(0, (math.min(ax, bx) - band - 0.5).floor());
       final x1 = math.min(n - 1, (math.max(ax, bx) + band - 0.5).ceil());
       final y0 = math.max(0, (math.min(ay, by) - band - 0.5).floor());
@@ -432,9 +479,7 @@ void _refineNearOutline(
         final row = y * n;
         for (var x = x0; x <= x1; x++) {
           final px = x + 0.5;
-          var t = lengthSquared == 0
-              ? 0.0
-              : ((px - ax) * dx + (py - ay) * dy) / lengthSquared;
+          var t = ((px - ax) * dx + (py - ay) * dy) * invLengthSquared;
           if (t < 0) {
             t = 0;
           } else if (t > 1) {
@@ -443,8 +488,8 @@ void _refineNearOutline(
           final ex = ax + dx * t - px, ey = ay + dy * t - py;
           final distanceSquared = ex * ex + ey * ey;
           final index = row + x;
-          if (distanceSquared < best[index] * best[index]) {
-            best[index] = math.sqrt(distanceSquared);
+          if (distanceSquared < bestSq[index]) {
+            bestSq[index] = distanceSquared;
           }
         }
       }
@@ -452,8 +497,9 @@ void _refineNearOutline(
   }
   final emPerPixel = (1 + 2 * fluidPadding) / n;
   for (var i = 0; i < data.length; i++) {
-    final distance = best[i];
-    if (distance < band) {
+    final dSq = bestSq[i];
+    if (dSq < bandSq) {
+      final distance = math.sqrt(dSq);
       data[i] = (inside[i] == 1 ? -distance : distance) * emPerPixel;
     }
   }
@@ -551,10 +597,14 @@ final class FluidFieldStore implements FieldCacheHooks {
   final Queue<_Job> _background = Queue<_Job>();
   var _scheduled = false;
   var _running = 0;
+  var _skipNextWebFrame = false;
+  var _urgentStartedThisFrame = 0;
+  var _urgentBudgetResetScheduled = false;
 
   /// Builds in flight at once. Native platforms build in background isolates,
-  /// so a few can overlap; the web has no isolates and builds one per frame.
+  /// so a few can overlap; the web has no isolates and builds one at a time.
   static const int _maxRunning = kIsWeb ? 1 : 3;
+  static const int _immediateUrgentBudget = kIsWeb ? 2 : _maxRunning;
 
   static SizedLruCache<_FieldKey, FluidFieldHandle> _newCache(int maxBytes) =>
       SizedLruCache<_FieldKey, FluidFieldHandle>(
@@ -582,6 +632,9 @@ final class FluidFieldStore implements FieldCacheHooks {
     // queue forever.
     _running = 0;
     _scheduled = false;
+    _skipNextWebFrame = false;
+    _urgentStartedThisFrame = 0;
+    _urgentBudgetResetScheduled = false;
     _schedule();
   }
 
@@ -630,21 +683,72 @@ final class FluidFieldStore implements FieldCacheHooks {
     }
   }
 
-  /// Starts builds after a frame is drawn, so warming many glyphs never
-  /// blocks animation for long.
+  void _scheduleUrgentBudgetReset() {
+    if (_urgentBudgetResetScheduled) return;
+    _urgentBudgetResetScheduled = true;
+    final binding = SchedulerBinding.instance;
+    binding.addPostFrameCallback((_) {
+      _urgentBudgetResetScheduled = false;
+      _urgentStartedThisFrame = 0;
+      _schedule();
+    }, debugLabel: 'morphnext.fluidUrgentBudget');
+    binding.ensureVisualUpdate();
+  }
+
+  /// Starts urgent single-icon pairs immediately so a tap or comparison starts
+  /// on frame 0 without waiting an extra vsync; larger bursts and background
+  /// precaching yield across frames so animations stay smooth.
   void _schedule() {
-    if (_scheduled ||
-        _running >= _maxRunning ||
-        (_urgent.isEmpty && _background.isEmpty)) {
+    if (_running >= _maxRunning || (_urgent.isEmpty && _background.isEmpty)) {
+      return;
+    }
+    if (_urgent.isNotEmpty &&
+        _urgentStartedThisFrame < _immediateUrgentBudget) {
+      while (_running < _maxRunning &&
+          _urgent.isNotEmpty &&
+          _urgentStartedThisFrame < _immediateUrgentBudget) {
+        _urgentStartedThisFrame++;
+        _scheduleUrgentBudgetReset();
+        _start(_urgent.removeFirst());
+      }
+      if (_urgent.isEmpty && _background.isEmpty) return;
+    }
+    if (_scheduled || _running >= _maxRunning) {
       return;
     }
     _scheduled = true;
     final binding = SchedulerBinding.instance;
+    if (kIsWeb && _urgent.isEmpty) {
+      // Precaching on the web shares the UI thread: run in idle scheduler
+      // slots so active animations keep their frame budget.
+      unawaited(
+        binding.scheduleTask<void>(
+          () {
+            _scheduled = false;
+            if (_running >= _maxRunning) return;
+            final queue = _urgent.isNotEmpty ? _urgent : _background;
+            if (queue.isEmpty) return;
+            _start(queue.removeFirst());
+          },
+          Priority.idle,
+          debugLabel: 'morphnext.fluidPrecache',
+        ),
+      );
+      return;
+    }
     binding.addPostFrameCallback((_) {
       _scheduled = false;
+      if (kIsWeb && _skipNextWebFrame && _urgent.length > 1) {
+        // Give active shader animations one clean vsync between consecutive
+        // UI-thread builds when a burst of glyphs is warming on the web.
+        _skipNextWebFrame = false;
+        _schedule();
+        return;
+      }
       while (_running < _maxRunning) {
         final queue = _urgent.isNotEmpty ? _urgent : _background;
         if (queue.isEmpty) return;
+        if (kIsWeb) _skipNextWebFrame = _urgent.isNotEmpty;
         _start(queue.removeFirst());
       }
     }, debugLabel: 'morphnext.fluidField');

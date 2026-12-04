@@ -29,6 +29,7 @@ final class _EndlessMorphShowcaseState extends State<EndlessMorphShowcase> {
   late IconCatalogEntry _to;
   late IconData _displayedIcon;
   Brightness? _brightness;
+  bool _tickersEnabled = true;
   Timer? _pauseTimer;
   var _morphing = false;
 
@@ -48,6 +49,7 @@ final class _EndlessMorphShowcaseState extends State<EndlessMorphShowcase> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final brightness = Theme.of(context).brightness;
+    final tickersEnabled = TickerMode.valuesOf(context).enabled;
     if (_brightness != null && brightness != _brightness && _morphing) {
       _from = _to;
       _to = _pickDifferentFrom(_from.icon);
@@ -56,6 +58,14 @@ final class _EndlessMorphShowcaseState extends State<EndlessMorphShowcase> {
       _scheduleNextMorph();
     }
     _brightness = brightness;
+    if (tickersEnabled != _tickersEnabled) {
+      _tickersEnabled = tickersEnabled;
+      if (!tickersEnabled) {
+        _pauseTimer?.cancel();
+      } else if (!_morphing) {
+        _scheduleNextMorph();
+      }
+    }
   }
 
   IconCatalogEntry _pickDifferentFrom(IconData current) {
@@ -68,8 +78,9 @@ final class _EndlessMorphShowcaseState extends State<EndlessMorphShowcase> {
 
   void _scheduleNextMorph() {
     _pauseTimer?.cancel();
+    if (!_tickersEnabled) return;
     _pauseTimer = Timer(widget.pause, () {
-      if (!mounted) return;
+      if (!mounted || !_tickersEnabled) return;
       setState(() {
         _displayedIcon = _to.icon;
         _morphing = true;
