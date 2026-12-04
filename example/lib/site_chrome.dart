@@ -73,7 +73,7 @@ class _MorphnextTopBarState extends State<MorphnextTopBar> {
   Timer? _brandMorphTimer;
   IconData _brandIcon = Icons.play_arrow_rounded;
 
-  static const _pageNames = ['RANDOM', 'PLAYGROUND'];
+  static const _pageNames = ['RANDOM', 'PLAYGROUND', 'ENGINES'];
   static const _statsRefreshInterval = Duration(seconds: 125);
   static final _pubDevUri = Uri.parse('https://pub.dev/packages/morphnext');
   static final _githubUri = Uri.parse('https://github.com/KickNext/morphnext');

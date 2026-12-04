@@ -33,6 +33,10 @@ void main() {
       findsOneWidget,
     );
     expect(
+      find.byKey(const ValueKey<String>('page_tab_engines')),
+      findsOneWidget,
+    );
+    expect(
       find.byKey(const ValueKey<String>('theme_toggle_button')),
       findsOneWidget,
     );
@@ -58,11 +62,73 @@ void main() {
     expect(find.byKey(const ValueKey<String>('from-picker')), findsOneWidget);
     expect(find.byKey(const ValueKey<String>('random-page')), findsNothing);
 
+    await tester.tap(find.byKey(const ValueKey<String>('page_tab_engines')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey<String>('engines-page')), findsOneWidget);
+    expect(find.text('PARTS MOVE, OR INK FLOWS.'), findsOneWidget);
+
     await tester.tap(find.byKey(const ValueKey<String>('page_tab_random')));
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey<String>('random-page')), findsOneWidget);
     expect(find.byKey(const ValueKey<String>('playground-page')), findsNothing);
+  });
+
+  testWidgets('legacy /fluid-lab route redirects to /engines', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      const MorphnextExampleApp(
+        initialLocation: '/fluid-lab',
+        loadLiveMetadata: false,
+        useGoogleFonts: false,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey<String>('engines-page')), findsOneWidget);
+    expect(find.text('PARTS MOVE, OR INK FLOWS.'), findsOneWidget);
+    expect(find.text('FLUID · EXPERIMENTAL'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('playground compare mode splits contour and fluid side by side', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      const MorphnextExampleApp(
+        initialLocation: '/playground',
+        loadLiveMetadata: false,
+        useGoogleFonts: false,
+      ),
+    );
+    await tester.pump();
+
+    final compare = find.byKey(const ValueKey<String>('engine-compare'));
+    await _reveal(tester, compare);
+    await tester.tap(compare);
+    await tester.pump();
+
+    expect(find.text('CONTOUR'), findsOneWidget);
+    expect(find.text('FLUID'), findsOneWidget);
+    expect(find.text('EXPERIMENTAL'), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('fluid-inflate')), findsNothing);
+
+    final custom = find.byKey(const ValueKey<String>('look-custom'));
+    await _reveal(tester, custom);
+    await tester.tap(custom);
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey<String>('fluid-inflate')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('fluid-softness')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey<String>('fluid-shrink')), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('top bar toggles the theme across the install block', (

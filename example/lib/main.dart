@@ -15,6 +15,7 @@ import 'endless_morph_showcase.dart';
 import 'icon_browser.dart';
 import 'icon_catalog.dart';
 import 'install_block.dart';
+import 'fluid_lab.dart';
 import 'site_chrome.dart';
 import 'studio.dart';
 
@@ -277,8 +278,18 @@ GoRouter _buildRouter({
             ),
           ],
         ),
+        StatefulShellBranch(
+          routes: <RouteBase>[
+            GoRoute(
+              path: '/engines',
+              name: 'engines',
+              builder: (context, state) => const FluidLabPage(),
+            ),
+          ],
+        ),
       ],
     ),
+    GoRoute(path: '/fluid-lab', redirect: (context, state) => '/engines'),
   ],
   errorBuilder: (context, state) => const _RouteErrorPage(),
 );
@@ -432,6 +443,7 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
   static const _springChoices = <_SpringChoice>[
     (label: 'Smooth', spring: MorphSprings.smooth),
     (label: 'Snappy', spring: MorphSprings.snappy),
+    (label: 'Bouncy', spring: MorphSprings.bouncy),
   ];
 
   static const _curveChoices = <({String label, Curve curve})>[
@@ -450,10 +462,32 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
     (label: 'Violet', color: Color(0xFFD7AEFB)),
   ];
 
+  static const _looks = <({String key, String label, FluidMorphEngine engine})>[
+    (key: 'crisp', label: 'Crisp', engine: FluidMorphEngine.crisp),
+    (key: 'liquid', label: 'Liquid', engine: FluidMorphEngine.liquid),
+    (key: 'soft', label: 'Soft', engine: FluidMorphEngine.soft),
+  ];
+
   IconData _heroFrom = Icons.menu;
   IconData _heroTo = Icons.close;
   var _heroShowingTo = false;
   var _heroMotion = _HeroMotion.spring;
+  var _heroFluid = false;
+  var _compareEngines = false;
+  var _customFluidLook = false;
+  var _fluidInflate = FluidMorphEngine.liquid.inflate;
+  var _fluidSoftness = FluidMorphEngine.liquid.softness;
+  var _fluidShrink = FluidMorphEngine.liquid.shrink;
+  var _shuffleSerial = 0;
+
+  FluidMorphEngine get _effectiveFluidEngine => FluidMorphEngine(
+    inflate: _fluidInflate,
+    softness: _fluidSoftness,
+    shrink: _fluidShrink,
+  );
+
+  MorphEngine get _heroEngine =>
+      _heroFluid ? _effectiveFluidEngine : MorphEngine.contour;
   var _heroSize = 184.0;
   var _heroProgress = 0.0;
   Color? _heroColor;
@@ -469,6 +503,7 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
   final _dice = math.Random();
   var _randomMode = false;
   var _shuffleAuto = false;
+  var _tickersEnabled = true;
   var _shuffleInterval = const Duration(milliseconds: 1400);
   Timer? _shuffleTimer;
   Timer? _copyResetTimer;
@@ -503,6 +538,32 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final enabled = TickerMode.valuesOf(context).enabled;
+    if (enabled != _tickersEnabled) {
+      _tickersEnabled = enabled;
+      _syncShuffleTimer();
+    }
+    if (enabled && (_heroFluid || _compareEngines)) {
+      _prewarmPlaygroundFluid();
+    }
+  }
+
+  void _prewarmPlaygroundFluid([IconData? from, IconData? to]) {
+    if (!mounted) return;
+    unawaited(
+      precacheMorph(
+        context,
+        from: from ?? _heroFrom,
+        to: to ?? _heroTo,
+        engine: _effectiveFluidEngine,
+        size: _heroSize,
+      ).catchError((Object _) {}),
+    );
+  }
+
+  @override
   void dispose() {
     _shuffleTimer?.cancel();
     _copyResetTimer?.cancel();
@@ -521,6 +582,38 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
     do {
       candidate = heroIconCatalog[_dice.nextInt(heroIconCatalog.length)].icon;
     } while (candidate == current && heroIconCatalog.length > 1);
+    if (_compareEngines || _heroFluid) {
+      final roll = ++_shuffleSerial;
+      // Pre-warm both engines before flipping so Compare A/B starts both
+      // Contour and Fluid on the exact same vsync tick even on cold rolls.
+      unawaited(
+        Future.wait<void>(<Future<void>>[
+          precacheMorph(
+            context,
+            from: current,
+            to: candidate,
+            engine: _effectiveFluidEngine,
+            size: _heroSize,
+          ).catchError((Object _) {}),
+          if (_compareEngines)
+            precacheMorph(
+              context,
+              from: current,
+              to: candidate,
+              engine: MorphEngine.contour,
+              size: _heroSize,
+            ).catchError((Object _) {}),
+        ]).then((_) {
+          if (!mounted || roll != _shuffleSerial) return;
+          setState(() {
+            _heroTo = candidate;
+            _heroShowingTo = true;
+            _heroProgress = 1;
+          });
+        }),
+      );
+      return;
+    }
     setState(() {
       _heroTo = candidate;
       _heroShowingTo = true;
@@ -530,10 +623,27 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
 
   void _syncShuffleTimer() {
     _shuffleTimer?.cancel();
-    if (_randomMode && _shuffleAuto) {
-      _shuffleTimer = Timer.periodic(_shuffleInterval, (_) => _shuffleIcon());
+    if (_randomMode && _shuffleAuto && _tickersEnabled) {
+      _shuffleTimer = Timer.periodic(_shuffleInterval, (_) {
+        if (!mounted || !_tickersEnabled) return;
+        _shuffleIcon();
+      });
     }
   }
+
+  void _applyFluidLook(FluidMorphEngine look) {
+    setState(() {
+      _customFluidLook = false;
+      _fluidInflate = look.inflate;
+      _fluidSoftness = look.softness;
+      _fluidShrink = look.shrink;
+    });
+  }
+
+  bool _fluidLookMatches(FluidMorphEngine look) =>
+      (_fluidInflate - look.inflate).abs() < 1e-6 &&
+      (_fluidSoftness - look.softness).abs() < 1e-6 &&
+      (_fluidShrink - look.shrink).abs() < 1e-6;
 
   void _playManual() {
     _playback.duration = _manualDuration;
@@ -586,6 +696,7 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
       _heroShowingTo = false;
       _heroProgress = 0;
     });
+    if (_heroFluid || _compareEngines) _prewarmPlaygroundFluid();
   }
 
   void _swapEndpoints() {
@@ -596,6 +707,7 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
       _heroShowingTo = false;
       _heroProgress = 0;
     });
+    if (_heroFluid || _compareEngines) _prewarmPlaygroundFluid();
   }
 
   void _setHeroMotion(_HeroMotion motion) {
@@ -684,8 +796,35 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
         child: LayoutBuilder(
           builder: (context, constraints) {
             final stage = _morphStage(pair: pair, target: target);
-            final controls = _heroControls(targetLabel: targetLabel);
+            if (_compareEngines) {
+              final leftControls = _endpointAndAppearanceControls(
+                targetLabel: targetLabel,
+              );
+              final rightControls = _engineAndPhysicsControls();
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  stage,
+                  const SizedBox(height: 24),
+                  if (constraints.maxWidth >= 760)
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Expanded(child: leftControls),
+                        const SizedBox(width: 32),
+                        Expanded(child: rightControls),
+                      ],
+                    )
+                  else ...<Widget>[
+                    leftControls,
+                    const SizedBox(height: 22),
+                    rightControls,
+                  ],
+                ],
+              );
+            }
 
+            final controls = _heroControls(targetLabel: targetLabel);
             if (constraints.maxWidth >= 720) {
               return Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
@@ -708,7 +847,12 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
   }
 
   Widget _morphStage({required _MorphPair pair, required IconData target}) {
-    final Widget preview = _heroMotion == _HeroMotion.spring
+    Widget buildPreview({
+      required MorphEngine engine,
+      required double size,
+      required String keyPrefix,
+      String? semanticLabel,
+    }) => _heroMotion == _HeroMotion.spring
         ? AnimatedMorphIcon(
             // Keying on the endpoints deliberately rebuilds the widget when the
             // pair is re-picked. Rolling dice must NOT do that: a new key throws
@@ -716,75 +860,226 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
             // instead of animating into it, so shuffling holds one key and only
             // swaps [icon].
             key: _randomMode
-                ? const ValueKey<String>('primary-morph-random')
+                ? ValueKey<String>('$keyPrefix-random')
                 : ValueKey<String>(
-                    'primary-morph-${pair.from.codePoint}-${pair.to.codePoint}',
+                    '$keyPrefix-${pair.from.codePoint}-${pair.to.codePoint}',
                   ),
             icon: target,
+            engine: engine,
             spring: _effectiveHeroSpring,
-            size: _heroSize,
+            size: size,
             color: _heroColor,
-            semanticLabel: 'Primary morph preview',
+            semanticLabel: semanticLabel,
           )
         : MorphIcon(
             key: ValueKey<String>(
-              'primary-manual-${pair.from.codePoint}-${pair.to.codePoint}',
+              '$keyPrefix-manual-${pair.from.codePoint}-${pair.to.codePoint}',
             ),
             from: pair.from,
             to: pair.to,
             progress: AlwaysStoppedAnimation<double>(_heroProgress),
-            size: _heroSize,
+            engine: engine,
+            size: size,
             color: _heroColor,
-            semanticLabel: 'Primary morph preview',
+            semanticLabel: semanticLabel,
           );
 
-    return SizedBox(
+    if (!_compareEngines) {
+      return SizedBox(
+        key: const ValueKey<String>('primary-morph-stage'),
+        height: math.max(240, _heroSize + 56),
+        child: Center(
+          child: buildPreview(
+            engine: _heroEngine,
+            size: _heroSize,
+            keyPrefix: 'primary-morph',
+            semanticLabel: 'Primary morph preview',
+          ),
+        ),
+      );
+    }
+
+    return LayoutBuilder(
       key: const ValueKey<String>('primary-morph-stage'),
-      height: math.max(240, _heroSize + 56),
-      child: Center(child: preview),
+      builder: (context, constraints) {
+        final stacked = constraints.maxWidth < 520;
+        final paneWidth = stacked
+            ? constraints.maxWidth
+            : (constraints.maxWidth - 16) / 2;
+        final maxIconSize = (paneWidth - 64).clamp(48.0, 220.0);
+        final compareSize = math.min(_heroSize, maxIconSize);
+        final cardHeight = math.max(220.0, compareSize + 88);
+        final fluidAccent = _heroColor ?? Studio.primary;
+
+        Widget pane({
+          required String title,
+          required String subtitle,
+          required Color captionColor,
+          required Widget icon,
+        }) => Container(
+          height: cardHeight,
+          padding: const EdgeInsets.fromLTRB(18, 14, 18, 18),
+          decoration: BoxDecoration(
+            color: Studio.inset,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: Studio.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: <Widget>[
+                  StudioCaption(title, color: captionColor),
+                  Text(
+                    subtitle,
+                    style: Studio.mono(
+                      size: 10,
+                      color: Studio.faint,
+                      height: 1.0,
+                    ),
+                  ),
+                ],
+              ),
+              Expanded(child: Center(child: icon)),
+            ],
+          ),
+        );
+
+        final contourPane = pane(
+          title: 'CONTOUR',
+          subtitle: 'parts move',
+          captionColor: Studio.muted,
+          icon: buildPreview(
+            engine: MorphEngine.contour,
+            size: compareSize,
+            keyPrefix: 'compare-contour',
+            semanticLabel: 'Contour morph preview',
+          ),
+        );
+        final fluidPane = pane(
+          title: 'FLUID',
+          subtitle: 'experimental · ink flows',
+          captionColor: fluidAccent,
+          icon: buildPreview(
+            engine: _effectiveFluidEngine,
+            size: compareSize,
+            keyPrefix: 'compare-fluid',
+            semanticLabel: 'Fluid morph preview',
+          ),
+        );
+
+        if (stacked) {
+          return Column(
+            children: <Widget>[
+              contourPane,
+              const SizedBox(height: 12),
+              fluidPane,
+            ],
+          );
+        }
+        return Row(
+          children: <Widget>[
+            Expanded(child: contourPane),
+            const SizedBox(width: 16),
+            Expanded(child: fluidPane),
+          ],
+        );
+      },
     );
   }
 
   Widget _heroControls({required String targetLabel}) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: <Widget>[
-      Row(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: <Widget>[
-          Expanded(
-            child: _iconPicker(
-              key: const ValueKey<String>('from-picker'),
-              label: 'FROM',
-              value: _heroFrom,
-              from: true,
-            ),
-          ),
-          IconButton(
-            key: const ValueKey<String>('swap-icons'),
-            tooltip: 'Swap endpoints',
-            onPressed: _swapEndpoints,
-            icon: const Icon(Icons.swap_horiz),
-          ),
-          Expanded(
-            child: _iconPicker(
-              key: const ValueKey<String>('to-picker'),
-              label: 'TO',
-              value: _heroTo,
-              from: false,
-            ),
-          ),
-        ],
-      ),
-      // Random belongs here, next to the endpoints, because that is what it
-      // changes — which icon comes next. Spring vs Manual is a different axis
-      // entirely (what drives the progress), so folding random into that
-      // selector made the two read as alternatives when they in fact compose.
-      const SizedBox(height: 14),
-      _randomControls(),
+      _endpointAndAppearanceControls(targetLabel: targetLabel),
       const SizedBox(height: 22),
-      _heroMotionControls(targetLabel: targetLabel),
+      _engineAndPhysicsControls(),
     ],
   );
+
+  Widget _endpointAndAppearanceControls({required String targetLabel}) =>
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: <Widget>[
+              Expanded(
+                child: _iconPicker(
+                  key: const ValueKey<String>('from-picker'),
+                  label: 'FROM',
+                  value: _heroFrom,
+                  from: true,
+                ),
+              ),
+              IconButton(
+                key: const ValueKey<String>('swap-icons'),
+                tooltip: 'Swap endpoints',
+                onPressed: _swapEndpoints,
+                icon: const Icon(Icons.swap_horiz),
+              ),
+              Expanded(
+                child: _iconPicker(
+                  key: const ValueKey<String>('to-picker'),
+                  label: 'TO',
+                  value: _heroTo,
+                  from: false,
+                ),
+              ),
+            ],
+          ),
+          // Random belongs here, next to the endpoints, because that is what it
+          // changes — which icon comes next. Spring vs Manual is a different
+          // axis entirely (what drives the progress), so folding random into
+          // that selector made the two read as alternatives when they in fact
+          // compose.
+          const SizedBox(height: 14),
+          _randomControls(),
+          const SizedBox(height: 22),
+          // Transport row: pick the mode and fire it from the same line, so the
+          // trigger sits with the thing it triggers instead of drifting off on
+          // its own somewhere in the panel.
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: SegmentedButton<_HeroMotion>(
+                  key: const ValueKey<String>('hero-motion'),
+                  segments: const <ButtonSegment<_HeroMotion>>[
+                    ButtonSegment<_HeroMotion>(
+                      value: _HeroMotion.spring,
+                      label: Text('Spring'),
+                    ),
+                    ButtonSegment<_HeroMotion>(
+                      value: _HeroMotion.manual,
+                      label: Text('Manual'),
+                    ),
+                  ],
+                  selected: <_HeroMotion>{_heroMotion},
+                  showSelectedIcon: false,
+                  onSelectionChanged: (selection) =>
+                      _setHeroMotion(selection.single),
+                ),
+              ),
+              const SizedBox(width: 14),
+              _launchButton(targetLabel: targetLabel),
+            ],
+          ),
+          const SizedBox(height: 22),
+          _sectionLabel('APPEARANCE'),
+          _tuner(
+            label: 'SIZE',
+            readout: '${_heroSize.round()} px',
+            value: _heroSize,
+            min: 32,
+            max: 384,
+            sliderKey: const ValueKey<String>('hero-size'),
+            onChanged: (value) => setState(() => _heroSize = value),
+          ),
+          const SizedBox(height: 10),
+          _swatchRow(),
+        ],
+      );
 
   /// The playground's primary action: a single oversized transport button
   /// sitting under the stage, where the eye already is.
@@ -1162,50 +1457,120 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
     ),
   );
 
-  Widget _heroMotionControls({required String targetLabel}) => Column(
+  Widget _engineAndPhysicsControls() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: <Widget>[
-      // Transport row: pick the mode and fire it from the same line, so the
-      // trigger sits with the thing it triggers instead of drifting off on its
-      // own somewhere in the panel.
-      Row(
+      _sectionLabel('ENGINE'),
+      Wrap(
+        spacing: 8,
+        runSpacing: 8,
         children: <Widget>[
-          Expanded(
-            child: SegmentedButton<_HeroMotion>(
-              key: const ValueKey<String>('hero-motion'),
-              segments: const <ButtonSegment<_HeroMotion>>[
-                ButtonSegment<_HeroMotion>(
-                  value: _HeroMotion.spring,
-                  label: Text('Spring'),
-                ),
-                ButtonSegment<_HeroMotion>(
-                  value: _HeroMotion.manual,
-                  label: Text('Manual'),
-                ),
-              ],
-              selected: <_HeroMotion>{_heroMotion},
-              showSelectedIcon: false,
-              onSelectionChanged: (selection) =>
-                  _setHeroMotion(selection.single),
-            ),
+          ChoiceChip(
+            key: const ValueKey<String>('engine-contour'),
+            label: const Text('Contour'),
+            selected: !_compareEngines && !_heroFluid,
+            showCheckmark: false,
+            onSelected: (_) => setState(() {
+              _compareEngines = false;
+              _heroFluid = false;
+            }),
           ),
-          const SizedBox(width: 14),
-          _launchButton(targetLabel: targetLabel),
+          ChoiceChip(
+            key: const ValueKey<String>('engine-fluid'),
+            label: const Text('Fluid'),
+            selected: !_compareEngines && _heroFluid,
+            showCheckmark: false,
+            onSelected: (_) {
+              setState(() {
+                _compareEngines = false;
+                _heroFluid = true;
+              });
+              _prewarmPlaygroundFluid();
+            },
+          ),
+          ChoiceChip(
+            key: const ValueKey<String>('engine-compare'),
+            label: const Text('Compare A/B'),
+            selected: _compareEngines,
+            showCheckmark: false,
+            onSelected: (_) {
+              setState(() {
+                _compareEngines = !_compareEngines;
+                if (_compareEngines) _heroFluid = true;
+              });
+              if (_compareEngines || _heroFluid) _prewarmPlaygroundFluid();
+            },
+          ),
         ],
       ),
-      const SizedBox(height: 22),
-      _sectionLabel('APPEARANCE'),
-      _tuner(
-        label: 'SIZE',
-        readout: '${_heroSize.round()} px',
-        value: _heroSize,
-        min: 32,
-        max: 384,
-        sliderKey: const ValueKey<String>('hero-size'),
-        onChanged: (value) => setState(() => _heroSize = value),
-      ),
-      const SizedBox(height: 10),
-      _swatchRow(),
+      if (_heroFluid || _compareEngines) ...<Widget>[
+        const SizedBox(height: 14),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: <Widget>[
+            _sectionLabel('FLUID LOOK'),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: StudioChip(
+                'EXPERIMENTAL',
+                color: _heroColor ?? Studio.primary,
+              ),
+            ),
+          ],
+        ),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: <Widget>[
+            for (final choice in _looks)
+              ChoiceChip(
+                key: ValueKey<String>('look-${choice.key}'),
+                label: Text(choice.label),
+                selected: !_customFluidLook && _fluidLookMatches(choice.engine),
+                showCheckmark: false,
+                onSelected: (_) => _applyFluidLook(choice.engine),
+              ),
+            ChoiceChip(
+              key: const ValueKey<String>('look-custom'),
+              label: const Text('Custom'),
+              selected: _customFluidLook,
+              showCheckmark: false,
+              onSelected: (_) =>
+                  setState(() => _customFluidLook = !_customFluidLook),
+            ),
+          ],
+        ),
+        if (_customFluidLook) ...<Widget>[
+          const SizedBox(height: 10),
+          _tuner(
+            label: 'INFLATE',
+            readout: _fluidInflate.toStringAsFixed(3),
+            value: _fluidInflate,
+            min: 0,
+            max: FluidMorphEngine.maxInflate,
+            sliderKey: const ValueKey<String>('fluid-inflate'),
+            onChanged: (value) => setState(() => _fluidInflate = value),
+          ),
+          _tuner(
+            label: 'SOFTNESS',
+            readout: _fluidSoftness.toStringAsFixed(3),
+            value: _fluidSoftness,
+            min: 0,
+            max: FluidMorphEngine.maxSoftness,
+            sliderKey: const ValueKey<String>('fluid-softness'),
+            onChanged: (value) => setState(() => _fluidSoftness = value),
+          ),
+          _tuner(
+            label: 'SHRINK',
+            readout: _fluidShrink.toStringAsFixed(2),
+            value: _fluidShrink,
+            min: 0,
+            max: FluidMorphEngine.maxShrink,
+            sliderKey: const ValueKey<String>('fluid-shrink'),
+            onChanged: (value) => setState(() => _fluidShrink = value),
+          ),
+        ],
+      ],
       const SizedBox(height: 24),
       if (_heroMotion == _HeroMotion.spring) ...<Widget>[
         _sectionLabel('SPRING PHYSICS'),
@@ -1319,6 +1684,7 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
     return 'AnimatedMorphIcon(\n'
         '  icon: ${_iconCode(_heroShowingTo ? _heroTo : _heroFrom)},\n'
         '  size: ${_heroSize.round()},\n'
+        '$_engineCode'
         '  spring: SpringDescription(\n'
         '    mass: ${spring.mass.toStringAsFixed(2)},\n'
         '    stiffness: ${spring.stiffness.toStringAsFixed(1)},\n'
@@ -1338,11 +1704,26 @@ class _MorphPlaygroundPageState extends State<MorphPlaygroundPage>
         '  from: ${_iconCode(_heroFrom)},\n'
         '  to: ${_iconCode(_heroTo)},\n'
         '  size: ${_heroSize.round()},\n'
+        '$_engineCode'
         '  progress: CurvedAnimation(\n'
         '    parent: controller, // ${_manualDuration.inMilliseconds} ms\n'
         '    curve: Curves.$curve,\n'
         '  ),\n'
         ')';
+  }
+
+  String get _engineCode {
+    if (!_heroFluid && !_compareEngines) return '';
+    for (final choice in _looks) {
+      if (_fluidLookMatches(choice.engine)) {
+        return '  engine: FluidMorphEngine.${choice.key},\n';
+      }
+    }
+    return '  engine: const FluidMorphEngine(\n'
+        '    inflate: ${_fluidInflate.toStringAsFixed(3)},\n'
+        '    softness: ${_fluidSoftness.toStringAsFixed(3)},\n'
+        '    shrink: ${_fluidShrink.toStringAsFixed(2)},\n'
+        '  ),\n';
   }
 
   String _iconCode(IconData icon) {

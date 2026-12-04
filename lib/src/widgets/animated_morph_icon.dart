@@ -1,13 +1,16 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/widgets.dart';
 
+import '../fluid/fluid_morph.dart';
 import '../geometry/morph_plan.dart';
 import '../font/font_selection.dart';
 import '../morph_repository.dart';
 import '../morph_fallback_details.dart';
 import '../morph_spring.dart';
+import '../morph_engine.dart';
 import '../rendering/morph_painter.dart';
 import 'morph_diagnostics.dart';
 import 'morph_icon_frame.dart';
@@ -19,8 +22,13 @@ final class AnimatedMorphIcon extends StatefulWidget {
   /// Changing [icon] starts a spring transition from the currently visible
   /// shape. A new target can interrupt a transition without snapping back to
   /// the previous endpoint.
+  ///
+  /// [engine] chooses how shapes change: [MorphEngine.contour] (the default)
+  /// moves contours, and [MorphEngine.fluid] or a [FluidMorphEngine] preset
+  /// flows material.
   const AnimatedMorphIcon({
     required this.icon,
+    this.engine,
     this.size,
     this.fill,
     this.weight,
@@ -43,6 +51,23 @@ final class AnimatedMorphIcon extends StatefulWidget {
 
   /// The icon to display and morph toward when it changes.
   final IconData icon;
+
+  /// The algorithm that runs transitions; [MorphEngine.contour] when null.
+  ///
+  /// The engine in effect when [icon] changes runs that transition, so an
+  /// engine can be chosen per pair:
+  ///
+  /// ```dart
+  /// AnimatedMorphIcon(
+  ///   icon: icon,
+  ///   engine: isStateVariant ? FluidMorphEngine.soft : MorphEngine.contour,
+  /// )
+  /// ```
+  ///
+  /// Switching to another kind of engine without changing [icon] settles on
+  /// [icon]. Changing options of the same kind (such as one
+  /// [FluidMorphEngine] for another) applies to the running transition.
+  final MorphEngine? engine;
 
   /// The icon's logical size.
   ///
@@ -125,6 +150,45 @@ final class _AnimatedMorphIconState extends State<AnimatedMorphIcon>
   var _disableAnimations = false;
   MorphFontSelection _fontSelection = defaultMorphFontSelection;
   var _effectiveSize = 24.0;
+
+  /// Where a newly mounted fluid engine starts its first transition.
+  IconData? _fluidStartIcon;
+
+  static MorphEngine _engineOf(AnimatedMorphIcon widget) =>
+      widget.engine ?? MorphEngine.contour;
+
+  /// The glyph on screen for [oldWidget]: the nearer endpoint of a running
+  /// contour transition, or the last requested icon otherwise.
+  IconData _visibleIcon(AnimatedMorphIcon oldWidget) {
+    if (_engineOf(oldWidget) is ContourMorphEngine && _transitioning) {
+      return clampMorphProgress(_controller.value) < 0.5
+          ? _fromIcon
+          : _targetIcon;
+    }
+    return oldWidget.icon;
+  }
+
+  @override
+  void debugFillProperties(DiagnosticPropertiesBuilder properties) {
+    super.debugFillProperties(properties);
+    properties
+      ..add(DiagnosticsProperty<IconData>('icon', widget.icon))
+      ..add(
+        DiagnosticsProperty<MorphEngine>(
+          'engine',
+          widget.engine,
+          defaultValue: null,
+        ),
+      )
+      ..add(
+        FlagProperty(
+          'transitioning',
+          value: _transitioning,
+          ifTrue: 'transitioning',
+        ),
+      );
+  }
+
   var _devicePixelRatio = 1.0;
 
   @override
@@ -173,7 +237,23 @@ final class _AnimatedMorphIconState extends State<AnimatedMorphIcon>
       directionChanged = direction != _direction;
       _direction = direction;
     }
-    if (oldWidget.icon != widget.icon) {
+    final engineKindChanged =
+        _engineOf(oldWidget).runtimeType != _engineOf(widget).runtimeType;
+    if (engineKindChanged) {
+      // The new engine runs this transition, starting from the glyph that was
+      // on screen (or settles, when the icon is unchanged).
+      final visible = _visibleIcon(oldWidget);
+      _fluidStartIcon = null;
+      if (oldWidget.icon == widget.icon) {
+        _settleImmediately(widget.icon);
+      } else if (_engineOf(widget) is FluidMorphEngine) {
+        _settleImmediately(widget.icon);
+        _fluidStartIcon = visible;
+      } else {
+        _settleImmediately(visible);
+        _beginTransition(widget.icon);
+      }
+    } else if (oldWidget.icon != widget.icon) {
       _beginTransition(widget.icon);
     } else if (oldWidget.spring != widget.spring &&
         !_validSpring(widget.spring)) {
@@ -216,7 +296,11 @@ final class _AnimatedMorphIconState extends State<AnimatedMorphIcon>
     final bundle = _bundle;
     final direction = _direction;
     if (bundle == null || direction == null) return;
-    if (_disableAnimations || !_validSpring(widget.spring)) {
+    if (_engineOf(widget) is! ContourMorphEngine ||
+        _disableAnimations ||
+        !_validSpring(widget.spring)) {
+      // Other engines animate themselves; keep contour state settled so a
+      // later switch back starts from the right icon.
       _settleImmediately(target);
       return;
     }
@@ -355,6 +439,18 @@ final class _AnimatedMorphIconState extends State<AnimatedMorphIcon>
     final style = _resolveStyle(context);
     _effectiveSize = style.size;
     _devicePixelRatio = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1;
+    if (_engineOf(widget) case final FluidMorphEngine fluid) {
+      return FluidAnimatedIcon(
+        icon: widget.icon,
+        initialIcon: _fluidStartIcon,
+        engine: fluid,
+        iconStyle: style,
+        spring: widget.spring,
+        onEnd: widget.onEnd,
+        onFallback: widget.onFallback,
+        semanticLabel: widget.semanticLabel,
+      );
+    }
     final plan = _plan;
     return MorphIconFrame(
       from: _fromIcon,

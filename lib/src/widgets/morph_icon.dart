@@ -2,10 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 
+import '../fluid/fluid_morph.dart';
 import '../font/font_selection.dart';
 import '../morph_fallback_details.dart';
 import '../geometry/morph_plan.dart';
 import '../morph_repository.dart';
+import '../morph_engine.dart';
 import '../rendering/morph_painter.dart';
 import 'morph_diagnostics.dart';
 import 'morph_icon_frame.dart';
@@ -21,6 +23,7 @@ final class MorphIcon extends StatefulWidget {
     required this.from,
     required this.to,
     required this.progress,
+    this.engine,
     this.size,
     this.fill,
     this.weight,
@@ -47,6 +50,10 @@ final class MorphIcon extends StatefulWidget {
 
   /// Controls the interpolation between [from] and [to].
   final Animation<double> progress;
+
+  /// The algorithm used between [from] and [to]; [MorphEngine.contour] when
+  /// null.
+  final MorphEngine? engine;
 
   /// The icon's logical size.
   ///
@@ -136,6 +143,8 @@ final class _MorphIconState extends State<MorphIcon> {
     final fontSelection = _resolveStyle(context).fontSelection;
     if (oldWidget.from != widget.from ||
         oldWidget.to != widget.to ||
+        (oldWidget.engine ?? MorphEngine.contour).runtimeType !=
+            (widget.engine ?? MorphEngine.contour).runtimeType ||
         oldWidget.textDirection != widget.textDirection ||
         fontSelection != _fontSelection) {
       _direction = widget.textDirection ?? Directionality.of(context);
@@ -155,7 +164,12 @@ final class _MorphIconState extends State<MorphIcon> {
     final bundle = _bundle;
     final direction = _direction;
     _plan = null;
-    if (bundle == null || direction == null || widget.from == widget.to) return;
+    if (bundle == null ||
+        direction == null ||
+        widget.from == widget.to ||
+        widget.engine is FluidMorphEngine) {
+      return;
+    }
     unawaited(
       _loadPlan(
         requestId,
@@ -199,6 +213,17 @@ final class _MorphIconState extends State<MorphIcon> {
   @override
   Widget build(BuildContext context) {
     final style = _resolveStyle(context);
+    if (widget.engine case final FluidMorphEngine fluid) {
+      return FluidControlledIcon(
+        from: widget.from,
+        to: widget.to,
+        progress: widget.progress,
+        engine: fluid,
+        iconStyle: style,
+        onFallback: widget.onFallback,
+        semanticLabel: widget.semanticLabel,
+      );
+    }
     final plan = _plan;
     final canPaint = widget.from != widget.to && plan != null;
     final canonical = widget.from == widget.to ? widget.from : null;

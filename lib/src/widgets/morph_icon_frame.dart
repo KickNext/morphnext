@@ -83,7 +83,7 @@ final class MorphIconFrame extends StatelessWidget {
   final MorphIconStyle style;
   final String? semanticLabel;
   final IconData? canonical;
-  final MorphPainter? painter;
+  final CustomPainter? painter;
 
   @override
   Widget build(BuildContext context) {
