@@ -566,6 +566,7 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
       late List<FluidRigid> poses;
       late FluidFieldHandle next;
       late FluidField source;
+      FluidFieldHandle? visibleHandle;
 
       if (!continues) {
         // Start from the glyph on screen: load both endpoints and the shader
@@ -679,18 +680,19 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
           acquired.add(baked);
         }
         if (visibleFuture != null) {
-          final visibleHandle = results[cursor++] as FluidFieldHandle;
+          visibleHandle = results[cursor++] as FluidFieldHandle;
           acquired.add(visibleHandle);
           source = visibleHandle.field;
         } else {
           source = previousTarget.field;
         }
       }
-      final motion = fluidMotion(source, visiblePose, next.field);
       if (!mounted || request != _request) {
         releaseAcquired();
         return;
       }
+      final motion = fluidMotion(source, visiblePose, next.field);
+      visibleHandle?.release();
       setState(() {
         _releaseFields();
         _prefix = prefix;

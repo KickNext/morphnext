@@ -873,6 +873,46 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'interrupting before halfway releases temporary visible-field handle',
+    (tester) async {
+      final bundle = fixtureBundle();
+      final resolution = fluidResolution(48, 1);
+      FluidFieldHandle? probe;
+      final acquireFuture = FluidFieldStore.instance
+          .acquire(
+            bundle,
+            testQuadraticIcon,
+            TextDirection.ltr,
+            defaultMorphFontSelection,
+            resolution,
+          )
+          .then((handle) => probe = handle);
+      await _pumpUntil(tester, () => probe != null);
+      await acquireFuture;
+      final image = probe!.image;
+
+      Widget host(IconData icon) => _host(
+        bundle,
+        AnimatedMorphIcon(icon: icon, engine: MorphEngine.fluid, size: 48),
+      );
+
+      await tester.pumpWidget(host(testQuadraticIcon));
+      await tester.pumpWidget(host(testCompositeIcon));
+      await _pumpUntil(tester, () => _fluidPaint.evaluate().isNotEmpty);
+      await tester.pump(const Duration(milliseconds: 10));
+      await tester.pumpWidget(host(testSquareWithHoleIcon));
+      await _pumpUntil(tester, () => _painter(tester).fields.length == 3);
+      await tester.pumpAndSettle();
+
+      await tester.pumpWidget(const SizedBox());
+      MorphCache.clear();
+      probe!.release();
+      expect(MorphCache.currentFields, 0);
+      expect(image.debugDisposed, isTrue);
+    },
+  );
 }
 
 final Finder _fluidPaint = find.byWidgetPredicate(
