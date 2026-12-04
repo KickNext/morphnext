@@ -650,6 +650,7 @@ final class FluidFieldStore implements FieldCacheHooks {
   var _generation = 0;
   final Map<_FieldKey, List<Completer<FluidFieldHandle>>> _waiters =
       <_FieldKey, List<Completer<FluidFieldHandle>>>{};
+  final Map<_FieldKey, int> _cacheGenerations = <_FieldKey, int>{};
   final Queue<_Job> _urgent = Queue<_Job>();
   final Queue<_Job> _background = Queue<_Job>();
   var _scheduled = false;
@@ -714,11 +715,16 @@ final class FluidFieldStore implements FieldCacheHooks {
     final completer = Completer<FluidFieldHandle>();
     final waiting = _waiters[key];
     if (waiting != null) {
+      _cacheGenerations[key] = _generation;
       waiting.add(completer);
-      if (urgent) _promote(key);
+      if (urgent) {
+        _promote(key);
+        _schedule();
+      }
       return completer.future;
     }
     _waiters[key] = <Completer<FluidFieldHandle>>[completer];
+    _cacheGenerations[key] = _generation;
     final job = (
       key,
       () => MorphRepository.forBundle(bundle)
@@ -814,24 +820,26 @@ final class FluidFieldStore implements FieldCacheHooks {
 
   void _start(_Job job) {
     final (key, build) = job;
-    final generation = _generation;
+    final runGeneration = _generation;
     _running++;
     build()
         .then(
           (field) {
             final waiters = _waiters.remove(key) ?? const [];
-            // Waiters take their references before the cache may decline
-            // the field, so it is never disposed while still wanted.
+            final cacheGeneration = _cacheGenerations.remove(key);
+            // Retain our own reference before notifying waiters so the field
+            // cannot be disposed while we decide whether to cache it.
+            final own = field.retain();
             for (final waiter in waiters) {
               waiter.complete(field.retain());
             }
-            final own = field.retain();
-            if (generation != _generation ||
+            if (cacheGeneration != _generation ||
                 !_cache.putSized(key, own, field.bytes)) {
               own.release();
             }
           },
           onError: (Object error, StackTrace stack) {
+            _cacheGenerations.remove(key);
             final waiters = _waiters.remove(key) ?? const [];
             for (final waiter in waiters) {
               waiter.completeError(error, stack);
@@ -840,7 +848,7 @@ final class FluidFieldStore implements FieldCacheHooks {
         )
         .whenComplete(() {
           // A reset already forgot builds of earlier generations.
-          if (generation == _generation) _running--;
+          if (runGeneration == _generation) _running--;
           _schedule();
         });
   }

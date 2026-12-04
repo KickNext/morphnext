@@ -1034,6 +1034,32 @@ void main() {
       expect(alpha[y * 128 + 64], greaterThan(0));
     },
   );
+
+  testWidgets(
+    'MorphCache.clear prevents already-queued precache work from repopulating cache',
+    (tester) async {
+      final bundle = fixtureBundle();
+      FluidFieldHandle? handle;
+      final future = FluidFieldStore.instance
+          .acquire(
+            bundle,
+            testQuadraticIcon,
+            TextDirection.ltr,
+            defaultMorphFontSelection,
+            128,
+            urgent: false,
+          )
+          .then((value) => handle = value);
+      // Clear before the queued background build starts on the post-frame turn.
+      MorphCache.clear();
+      await _pumpUntil(tester, () => handle != null);
+      await future;
+      handle!.release();
+
+      expect(MorphCache.currentFields, 0);
+      expect(MorphCache.currentFieldBytes, 0);
+    },
+  );
 }
 
 final Finder _fluidPaint = find.byWidgetPredicate(
