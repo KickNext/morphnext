@@ -252,6 +252,12 @@ Future<FluidField> buildFluidField(MorphShape shape, int size) async {
   return FluidField._(size, data, image, fluidShapePath(shape), pad: pad);
 }
 
+double _clampFluidRange(double d) {
+  if (d < -fluidRange) return -fluidRange;
+  if (d > fluidRange) return fluidRange;
+  return d;
+}
+
 /// Bakes a weighted mix of fields of equal size into one: the visible shape
 /// when a transition is interrupted again before it settles. [poses] are the
 /// fields' current poses (see [FluidRigid]); the baked field is unposed. The
@@ -275,7 +281,7 @@ Future<FluidFieldHandle> blendFluidFields(
       final source = fields[f].data;
       final w = weights[f];
       for (var i = 0; i < data.length; i++) {
-        data[i] += source[i] * w;
+        data[i] += _clampFluidRange(source[i]) * w;
       }
     }
   } else {
@@ -329,12 +335,14 @@ Float32List _blendPosed(
         final ex = -targetPad + (x + 0.5) * span / size;
         data[y * size + x] +=
             w *
-            sampleFluid(
-              source,
-              size,
-              pose.applyX(ex, ey),
-              pose.applyY(ex, ey),
-              pad: sourcePad,
+            _clampFluidRange(
+              sampleFluid(
+                source,
+                size,
+                pose.applyX(ex, ey),
+                pose.applyY(ex, ey),
+                pad: sourcePad,
+              ),
             );
       }
     }

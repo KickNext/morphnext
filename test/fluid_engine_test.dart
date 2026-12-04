@@ -913,6 +913,127 @@ void main() {
       expect(image.debugDisposed, isTrue);
     },
   );
+
+  testWidgets(
+    'blendFluidFields clamps source distances to fluidRange like the shader',
+    (tester) async {
+      Float64List rect(double l, double t, double r, double b) =>
+          Float64List.fromList(<double>[l, t, r, t, r, b, l, b]);
+      MorphShape box(double l, double t, double r, double b) =>
+          MorphShape(<SampledContour>[
+            SampledContour(
+              rect(l, t, r, b),
+              signedArea: (r - l) * (b - t),
+              depth: 0,
+              parent: null,
+              isHole: false,
+            ),
+          ]);
+
+      final centerField = (await tester.runAsync(
+        () => buildFluidField(box(0.4, 0.4, 0.6, 0.6), 128),
+      ))!;
+      final farField = (await tester.runAsync(
+        () => buildFluidField(box(0.85, 0.85, 0.95, 0.95), 128),
+      ))!;
+      final centerHandle = centerField.retain();
+      final farHandle = farField.retain();
+      addTearDown(centerHandle.release);
+      addTearDown(farHandle.release);
+
+      // Raw distance of farField at (0.5, 0.5) is ~0.49 (> fluidRange = 0.25).
+      expect(sampleFluid(centerField.data, 128, 0.5, 0.5), closeTo(-0.1, 0.02));
+      expect(sampleFluid(farField.data, 128, 0.5, 0.5), greaterThan(0.4));
+
+      final unposed = (await tester.runAsync(
+        () => blendFluidFields(
+          <FluidField>[centerField, farField, farField],
+          <double>[0.8, 0.1, 0.1],
+        ),
+      ))!;
+      addTearDown(unposed.release);
+      expect(sampleFluid(unposed.field.data, 128, 0.5, 0.5), lessThan(0));
+      expect(
+        sampleFluid(unposed.field.data, 128, 0.5, 0.5),
+        closeTo(-0.03, 0.02),
+      );
+
+      final posed = (await tester.runAsync(
+        () => blendFluidFields(
+          <FluidField>[centerField, farField, farField],
+          <double>[0.8, 0.1, 0.1],
+          <FluidRigid>[
+            FluidRigid(0, 1e-6, 0),
+            FluidRigid.identity,
+            FluidRigid.identity,
+          ],
+        ),
+      ))!;
+      addTearDown(posed.release);
+      expect(sampleFluid(posed.field.data, 128, 0.5, 0.5), lessThan(0));
+      expect(
+        sampleFluid(posed.field.data, 128, 0.5, 0.5),
+        closeTo(-0.03, 0.02),
+      );
+    },
+  );
+
+  testWidgets(
+    'FluidPainter shrink scales off-center ink bounds without clipping',
+    (tester) async {
+      Float64List rect(double l, double t, double r, double b) =>
+          Float64List.fromList(<double>[l, t, r, t, r, b, l, b]);
+      final bar = MorphShape(<SampledContour>[
+        SampledContour(
+          rect(0.2, 0.8, 0.8, 0.9),
+          signedArea: 0.06,
+          depth: 0,
+          parent: null,
+          isHole: false,
+        ),
+      ]);
+      final field = (await tester.runAsync(() => buildFluidField(bar, 128)))!;
+      final handle = field.retain();
+      addTearDown(handle.release);
+      final program = (await tester.runAsync(fluidProgram))!;
+      final shader = program.fragmentShader();
+      addTearDown(shader.dispose);
+
+      const key = ValueKey<String>('shrink-bounds');
+      await tester.pumpWidget(
+        Center(
+          child: RepaintBoundary(
+            key: key,
+            child: SizedBox.square(
+              dimension: 128,
+              child: CustomPaint(
+                painter: FluidPainter(
+                  shaders: <ui.FragmentShader>[shader],
+                  fields: <FluidFieldHandle>[handle],
+                  weights: (_) => const <double>[1],
+                  poses: (_) => <FluidRigid>[FluidRigid.identity],
+                  bell: (_) => 1,
+                  animation: const AlwaysStoppedAnimation<double>(0.5),
+                  engine: const FluidMorphEngine(shrink: 0.3),
+                  color: const Color(0xff000000),
+                  shadows: const <Shadow>[],
+                  blendMode: null,
+                  devicePixelRatio: 1,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final alpha = await _alpha(tester, key);
+      // With shrink=0.3 at bell=1 (scale=0.7), y=0.80..0.90 maps to
+      // y=0.71..0.78, so row y=(0.72*128)=92 at x=64 must have ink.
+      final y = (0.72 * 128).round();
+      expect(alpha[y * 128 + 64], greaterThan(0));
+    },
+  );
 }
 
 final Finder _fluidPaint = find.byWidgetPredicate(

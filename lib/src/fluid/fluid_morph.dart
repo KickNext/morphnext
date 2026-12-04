@@ -175,10 +175,18 @@ final class FluidPainter extends CustomPainter {
       final bounds = p[f].inverse.transformBounds(field.bounds);
       ink = f == 0 ? bounds : ink.expandToInclude(bounds);
     }
-    final margin = engine.inflate + engine.softness + 0.04 + 2 / size.width;
-    final em = ink
-        .inflate(margin)
+    final glyphEm = ink
+        .inflate(engine.inflate + engine.softness + 0.04)
         .intersect(Rect.fromLTRB(-maxPad, -maxPad, 1 + maxPad, 1 + maxPad));
+    if (glyphEm.isEmpty) return;
+    final scale = 1 - engine.shrink * b;
+    final aa = size.width > 0 ? 2 / size.width : 0.0;
+    final em = Rect.fromLTRB(
+      0.5 + (glyphEm.left - 0.5) * scale - aa,
+      0.5 + (glyphEm.top - 0.5) * scale - aa,
+      0.5 + (glyphEm.right - 0.5) * scale + aa,
+      0.5 + (glyphEm.bottom - 0.5) * scale + aa,
+    );
     final rect = Rect.fromLTRB(
       em.left * size.width,
       em.top * size.height,
