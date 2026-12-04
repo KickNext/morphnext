@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -7,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:morphnext/morphnext.dart';
 import 'package:morphnext/src/fluid/fluid_field.dart';
 import 'package:morphnext/src/fluid/fluid_morph.dart';
+import 'package:morphnext/src/fluid/fluid_motion.dart';
 import 'package:morphnext/src/font/font_selection.dart';
 import 'package:morphnext/src/morph_repository.dart';
 import 'package:morphnext/src/rendering/morph_painter.dart';
@@ -94,6 +96,129 @@ void main() {
     }
     expect(hole, greaterThan(0));
     handle!.release();
+  });
+
+  group('fluidMotion', () {
+    Future<FluidField> field(WidgetTester tester, IconData icon) async {
+      FluidFieldHandle? handle;
+      final future = FluidFieldStore.instance
+          .acquire(
+            fixtureBundle(),
+            icon,
+            TextDirection.ltr,
+            defaultMorphFontSelection,
+            128,
+          )
+          .then((value) => handle = value);
+      await _pumpUntil(tester, () => handle != null);
+      await future;
+      addTearDown(handle!.release);
+      return handle!.field;
+    }
+
+    double degrees(FluidMotion motion) => motion.angle * 180 / math.pi;
+
+    testWidgets('turns glyphs that are rotations of each other', (
+      tester,
+    ) async {
+      final square = await field(tester, testSquareWithHoleIcon);
+      final diamond = await field(tester, testDiamondWithHoleIcon);
+      final chevron = await field(tester, testChevronIcon);
+      final turned = await field(tester, testRotatedChevronIcon);
+
+      final quarter = fluidMotion(chevron, FluidRigid.identity, turned);
+      expect(quarter, isNotNull);
+      expect(degrees(quarter!).abs(), closeTo(90, 1));
+      // Turning back is the same quarter turn the other way.
+      final back = fluidMotion(turned, FluidRigid.identity, chevron);
+      expect(degrees(back!), closeTo(-degrees(quarter), 1));
+      // The fixture diamond is a smaller turned square: turning alone does
+      // not explain it, so it flows. So do unrelated glyphs.
+      expect(fluidMotion(square, FluidRigid.identity, diamond), isNull);
+      expect(fluidMotion(chevron, FluidRigid.identity, square), isNull);
+    });
+
+    testWidgets('a glyph already turned into place does not move again', (
+      tester,
+    ) async {
+      final chevron = await field(tester, testChevronIcon);
+      final turned = await field(tester, testRotatedChevronIcon);
+      final quarter = fluidMotion(chevron, FluidRigid.identity, turned)!;
+      // Drawn through the whole motion, the chevron already is the target.
+      expect(fluidMotion(chevron, quarter.at(1).inverse, turned), isNull);
+      // A third of the way, it finishes the remaining turn.
+      final rest = fluidMotion(chevron, quarter.at(1 / 3).inverse, turned);
+      expect(rest, isNotNull);
+      expect(degrees(rest!), closeTo(degrees(quarter) * 2 / 3, 1));
+    });
+  });
+
+  testWidgets('an interrupted turn continues from the pose on screen', (
+    tester,
+  ) async {
+    final bundle = fixtureBundle();
+    await tester.pumpWidget(
+      _host(
+        bundle,
+        const AnimatedMorphIcon(
+          icon: testChevronIcon,
+          engine: MorphEngine.fluid,
+          size: 48,
+        ),
+      ),
+    );
+    await tester.pumpWidget(
+      _host(
+        bundle,
+        const AnimatedMorphIcon(
+          icon: testRotatedChevronIcon,
+          engine: MorphEngine.fluid,
+          size: 48,
+        ),
+      ),
+    );
+    await _pumpUntil(tester, () => _fluidPainter(tester) != null);
+    await tester.pump(const Duration(milliseconds: 40));
+    final turning = _fluidPainter(tester)!;
+    final before = turning.poses(turning.animation.value);
+    // The chevron is visibly part way through its quarter turn.
+    expect(before.first.angle.abs(), greaterThan(0.05));
+    expect(before.first.angle.abs(), lessThan(math.pi / 2 - 0.05));
+
+    await tester.pumpWidget(
+      _host(
+        bundle,
+        const AnimatedMorphIcon(
+          icon: testChevronIcon,
+          engine: MorphEngine.fluid,
+          size: 48,
+        ),
+      ),
+    );
+    await _pumpUntil(tester, () {
+      final painter = _fluidPainter(tester);
+      return painter != null && painter.fields.length == 3;
+    });
+    final back = _fluidPainter(tester)!;
+    final start = back.poses(0);
+    // The new transition starts exactly where the old one was.
+    for (var f = 0; f < 2; f++) {
+      expect(start[f].angle, closeTo(before[f].angle, 1e-9));
+      expect(start[f].dx, closeTo(before[f].dx, 1e-9));
+      expect(start[f].dy, closeTo(before[f].dy, 1e-9));
+    }
+    // ...and turns the chevron back to rest.
+    final rest = back.poses(1).last;
+    expect(rest.angle, closeTo(0, 1e-9));
+    expect(rest.dx, closeTo(0, 1e-9));
+    expect(rest.dy, closeTo(0, 1e-9));
+    expect(
+      back.poses(0.5).first.angle,
+      isNot(closeTo(start.first.angle, 1e-3)),
+    );
+
+    await tester.pumpAndSettle();
+    expect(_fluidPainter(tester), isNull);
   });
 
   testWidgets('fluid transition starts native and settles on its outline', (
@@ -492,6 +617,16 @@ Future<Uint8List> _alpha(WidgetTester tester, Key key) async {
       for (var i = 3; i < rgba.length; i += 4) rgba[i],
     ]);
   }))!;
+}
+
+FluidPainter? _fluidPainter(WidgetTester tester) {
+  for (final paint in tester.widgetList<CustomPaint>(
+    find.byType(CustomPaint),
+  )) {
+    final painter = paint.painter;
+    if (painter is FluidPainter) return painter;
+  }
+  return null;
 }
 
 Future<void> _pumpUntil(WidgetTester tester, bool Function() condition) async {

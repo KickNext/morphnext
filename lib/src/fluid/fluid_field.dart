@@ -13,6 +13,7 @@ import '../geometry/shape.dart';
 import '../cache/morph_cache.dart';
 import '../cache/sized_lru_cache.dart';
 import '../morph_repository.dart';
+import 'fluid_motion.dart';
 
 /// Padding around the em box covered by a field, in em. Lets inflated or
 /// overflowing glyphs keep a correct distance outside the box.
@@ -133,6 +134,9 @@ abstract final class FluidStats {
   /// Milliseconds spent packing and uploading each field texture.
   static final List<double> uploadMs = <double>[];
 
+  /// Wall-clock milliseconds from request to finished field, per glyph.
+  static final List<double> totalMs = <double>[];
+
   /// Snapshot fields created by interruptions.
   static int snapshots = 0;
 
@@ -140,6 +144,7 @@ abstract final class FluidStats {
     rasterMs.clear();
     transformMs.clear();
     uploadMs.clear();
+    totalMs.clear();
     snapshots = 0;
   }
 }
@@ -160,16 +165,26 @@ Path fluidShapePath(MorphShape shape) {
   return path;
 }
 
-/// Packs [data] (em) into an RGBA texture with 16-bit precision in R and G.
-Future<ui.Image> encodeFluidImage(Float32List data, int size) {
-  final pixels = Uint8List(size * size * 4);
-  for (var i = 0; i < data.length; i++) {
-    final v = (data[i] / fluidRange * 0.5 + 0.5).clamp(0.0, 1.0);
-    final q = (v * 65535).round();
-    pixels[i * 4] = q >> 8;
-    pixels[i * 4 + 1] = q & 255;
-    pixels[i * 4 + 3] = 255;
+/// Packs distances (em) as 16-bit values in the R and G channels of an RGBA
+/// buffer; alpha stays opaque so no premultiplication touches the data.
+Uint8List _packPixels(Float32List data) {
+  final pixels = Uint8List(data.length * 4);
+  for (var i = 0, o = 0; i < data.length; i++, o += 4) {
+    var v = data[i] / fluidRange * 0.5 + 0.5;
+    if (v < 0) {
+      v = 0;
+    } else if (v > 1) {
+      v = 1;
+    }
+    final q = (v * 65535 + 0.5).toInt();
+    pixels[o] = q >> 8;
+    pixels[o + 1] = q & 255;
+    pixels[o + 3] = 255;
   }
+  return pixels;
+}
+
+Future<ui.Image> _upload(Uint8List pixels, int size) {
   final completer = Completer<ui.Image>();
   ui.decodeImageFromPixels(
     pixels,
@@ -181,58 +196,68 @@ Future<ui.Image> encodeFluidImage(Float32List data, int size) {
   return completer.future;
 }
 
+/// Packs [data] (em) into an RGBA texture with 16-bit precision in R and G.
+Future<ui.Image> encodeFluidImage(Float32List data, int size) =>
+    _upload(_packPixels(data), size);
+
 /// Builds the signed distance field of [shape] at [size] × [size].
+///
+/// Rasterising, the distance transform and packing run in one background
+/// isolate where the platform has them; the UI thread only uploads the
+/// finished texture.
 Future<FluidField> buildFluidField(MorphShape shape, int size) async {
   final watch = Stopwatch()..start();
-  final recorder = ui.PictureRecorder();
-  final canvas = Canvas(recorder);
-  final scale = size / (1 + 2 * fluidPadding);
-  final path = fluidShapePath(shape);
-  canvas
-    ..scale(scale)
-    ..translate(fluidPadding, fluidPadding)
-    ..drawPath(path, Paint()..color = const Color(0xffffffff));
-  final picture = recorder.endRecording();
-  final mask = await picture.toImage(size, size);
-  picture.dispose();
-  final rgba = (await mask.toByteData(format: ui.ImageByteFormat.rawRgba))!;
-  mask.dispose();
-  final coverage = Uint8List(size * size);
-  for (var i = 0; i < coverage.length; i++) {
-    coverage[i] = rgba.getUint8(i * 4 + 3);
-  }
-  FluidStats.rasterMs.add(watch.elapsedMicroseconds / 1000);
-
-  watch
-    ..reset()
-    ..start();
-  final data = await compute(_signedDistance, (coverage, size));
-  FluidStats.transformMs.add(watch.elapsedMicroseconds / 1000);
-
-  watch
-    ..reset()
-    ..start();
-  final image = await encodeFluidImage(data, size);
-  FluidStats.uploadMs.add(watch.elapsedMicroseconds / 1000);
-  return FluidField._(size, data, image, path);
+  final contours = <Float64List>[
+    for (final contour in shape.contours) contour.points,
+  ];
+  final (data, pixels, rasterMs, distanceMs, packMs) = await compute(
+    _buildField,
+    (contours, size),
+  );
+  final upload = Stopwatch()..start();
+  final image = await _upload(pixels, size);
+  FluidStats.rasterMs.add(rasterMs);
+  FluidStats.transformMs.add(distanceMs);
+  FluidStats.uploadMs.add(packMs + upload.elapsedMicroseconds / 1000);
+  FluidStats.totalMs.add(watch.elapsedMicroseconds / 1000);
+  return FluidField._(size, data, image, fluidShapePath(shape));
 }
 
 /// Bakes a weighted mix of fields of equal size into one: the visible shape
-/// when a transition is interrupted again before it settles. The caller owns
-/// the returned handle.
+/// when a transition is interrupted again before it settles. [poses] are the
+/// fields' current poses (see [FluidRigid]); the baked field is unposed. The
+/// caller owns the returned handle.
 Future<FluidFieldHandle> blendFluidFields(
   List<FluidField> fields,
-  List<double> weights,
-) async {
+  List<double> weights, [
+  List<FluidRigid>? poses,
+]) async {
   final size = fields.first.size;
   assert(fields.every((field) => field.size == size));
-  final data = Float32List(size * size);
-  for (var f = 0; f < fields.length; f++) {
-    final source = fields[f].data;
-    final w = weights[f];
-    for (var i = 0; i < data.length; i++) {
-      data[i] += source[i] * w;
+  final Float32List data;
+  if (poses == null || poses.every((pose) => pose.isIdentity)) {
+    data = Float32List(size * size);
+    for (var f = 0; f < fields.length; f++) {
+      final source = fields[f].data;
+      final w = weights[f];
+      for (var i = 0; i < data.length; i++) {
+        data[i] += source[i] * w;
+      }
     }
+  } else {
+    final transforms = Float64List(fields.length * 4);
+    for (var f = 0; f < fields.length; f++) {
+      transforms
+        ..[f * 4] = poses[f].angle
+        ..[f * 4 + 1] = poses[f].dx
+        ..[f * 4 + 2] = poses[f].dy
+        ..[f * 4 + 3] = weights[f];
+    }
+    data = await compute(_blendPosed, (
+      <Float32List>[for (final field in fields) field.data],
+      transforms,
+      size,
+    ));
   }
   FluidStats.snapshots++;
   return FluidField._(
@@ -243,82 +268,256 @@ Future<FluidFieldHandle> blendFluidFields(
   ).retain();
 }
 
-Float32List _signedDistance((Uint8List, int) message) {
-  final (coverage, n) = message;
-  final inside = Uint8List(n * n), outside = Uint8List(n * n);
-  for (var i = 0; i < n * n; i++) {
-    final on = coverage[i] >= 128;
-    inside[i] = on ? 1 : 0;
-    outside[i] = on ? 0 : 1;
+Float32List _blendPosed((List<Float32List>, Float64List, int) input) {
+  final (sources, transforms, size) = input;
+  const span = 1 + 2 * fluidPadding;
+  final data = Float32List(size * size);
+  for (var f = 0; f < sources.length; f++) {
+    final pose = FluidRigid(
+      transforms[f * 4],
+      transforms[f * 4 + 1],
+      transforms[f * 4 + 2],
+    );
+    final w = transforms[f * 4 + 3];
+    final source = sources[f];
+    for (var y = 0; y < size; y++) {
+      final ey = -fluidPadding + (y + 0.5) * span / size;
+      for (var x = 0; x < size; x++) {
+        final ex = -fluidPadding + (x + 0.5) * span / size;
+        data[y * size + x] +=
+            w *
+            sampleFluid(source, size, pose.applyX(ex, ey), pose.applyY(ex, ey));
+      }
+    }
   }
-  final toInside = _edt(inside, n), toOutside = _edt(outside, n);
+  return data;
+}
+
+(Float32List, Uint8List, double, double, double) _buildField(
+  (List<Float64List>, int) input,
+) {
+  final (contours, n) = input;
+  final watch = Stopwatch()..start();
+  final inside = _insideAtCenters(contours, n);
+  final rasterMs = watch.elapsedMicroseconds / 1000;
+  watch
+    ..reset()
+    ..start();
+  final data = _signedDistance(inside, n);
+  _refineNearOutline(contours, inside, n, data);
+  final distanceMs = watch.elapsedMicroseconds / 1000;
+  watch
+    ..reset()
+    ..start();
+  final pixels = _packPixels(data);
+  return (data, pixels, rasterMs, distanceMs, watch.elapsedMicroseconds / 1000);
+}
+
+/// Whether each grid pixel's centre lies inside the glyph (non-zero winding),
+/// by scanline crossings at pixel-centre rows.
+Uint8List _insideAtCenters(List<Float64List> contours, int n) {
+  final scale = n / (1 + 2 * fluidPadding);
+  final crossings = List<List<double>>.generate(n, (_) => <double>[]);
+  for (final contour in contours) {
+    final m = contour.length;
+    for (var i = 0; i < m; i += 2) {
+      final j = i + 2 < m ? i + 2 : 0;
+      final ax = (contour[i] + fluidPadding) * scale;
+      final ay = (contour[i + 1] + fluidPadding) * scale;
+      final bx = (contour[j] + fluidPadding) * scale;
+      final by = (contour[j + 1] + fluidPadding) * scale;
+      if (ay == by) continue;
+      final up = ay < by;
+      final yMin = up ? ay : by, yMax = up ? by : ay;
+      // Rows whose centre y + 0.5 lies in [yMin, yMax).
+      final first = math.max(0, (yMin - 0.5).ceil());
+      final last = math.min(n - 1, (yMax - 0.5).ceil() - 1);
+      final slope = (bx - ax) / (by - ay);
+      for (var y = first; y <= last; y++) {
+        final row = crossings[y];
+        row
+          ..add(ax + (y + 0.5 - ay) * slope)
+          ..add(up ? 1 : -1);
+      }
+    }
+  }
+  final inside = Uint8List(n * n);
+  final order = <int>[];
+  for (var y = 0; y < n; y++) {
+    final row = crossings[y];
+    final count = row.length ~/ 2;
+    if (count == 0) continue;
+    order
+      ..clear()
+      ..addAll(List<int>.generate(count, (k) => k))
+      ..sort((a, b) => row[2 * a].compareTo(row[2 * b]));
+    var winding = 0;
+    for (var k = 0; k < count; k++) {
+      final c = order[k];
+      winding += row[2 * c + 1].toInt();
+      if (winding == 0 || k + 1 == count) continue;
+      final from = math.max(0, (row[2 * c] - 0.5).ceil());
+      final to = math.min(n, (row[2 * order[k + 1]] - 0.5).ceil());
+      final base = y * n;
+      for (var x = from; x < to; x++) {
+        inside[base + x] = 1;
+      }
+    }
+  }
+  return inside;
+}
+
+/// Signed distance in em (negative inside) from exact distance transforms of
+/// the inside mask; [_refineNearOutline] then makes the band near the outline
+/// exact.
+Float32List _signedDistance(Uint8List inside, int n) {
+  const inf = 1e20;
+  // toInside: squared distance to the nearest inside pixel (0 inside);
+  // toOutside: squared distance to the nearest outside pixel (0 outside).
+  final toInside = Float32List(n * n);
+  final toOutside = Float32List(n * n);
+  for (var i = 0; i < inside.length; i++) {
+    final isInside = inside[i] == 1;
+    toInside[i] = isInside ? 0 : inf;
+    toOutside[i] = isInside ? inf : 0;
+  }
+  final f = Float32List(n);
+  final d = Float32List(n);
+  final z = Float32List(n + 1);
+  final v = Int32List(n);
+  _edt2d(toInside, n, f, d, z, v);
+  _edt2d(toOutside, n, f, d, z, v);
   final emPerPixel = (1 + 2 * fluidPadding) / n;
   final out = Float32List(n * n);
   for (var i = 0; i < out.length; i++) {
-    // Sub-pixel edge from anti-aliased coverage keeps outlines smooth.
-    final edge = 0.5 - coverage[i] / 255;
-    final px = inside[i] == 1
-        ? -(math.sqrt(toOutside[i]) - 0.5)
+    final pixels = inside[i] == 1
+        ? 0.5 - math.sqrt(toOutside[i])
         : math.sqrt(toInside[i]) - 0.5;
-    final onEdge = coverage[i] > 0 && coverage[i] < 255;
-    out[i] = (onEdge ? edge : px) * emPerPixel;
+    out[i] = pixels * emPerPixel;
   }
   return out;
 }
 
-/// Felzenszwalb–Huttenlocher exact squared Euclidean distance transform.
-Float64List _edt(Uint8List feature, int n) {
-  const inf = 1e20;
-  final grid = Float64List(n * n);
-  for (var i = 0; i < n * n; i++) {
-    grid[i] = feature[i] == 1 ? 0 : inf;
-  }
-  final f = Float64List(n), d = Float64List(n), z = Float64List(n + 1);
-  final v = Int32List(n);
-  void pass() {
-    var k = 0;
-    v[0] = 0;
-    z[0] = -inf;
-    z[1] = inf;
-    for (var q = 1; q < n; q++) {
-      var s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
-      while (s <= z[k]) {
-        k--;
-        s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+/// Replaces distances within a few texels of the outline with exact
+/// distances to the glyph's polygon edges, signed by the inside mask.
+///
+/// The distance transform measures between pixel centres and is off by up to
+/// a texel near the outline; the endpoints of a transition, and their match
+/// with the vector outline, depend only on this band.
+void _refineNearOutline(
+  List<Float64List> contours,
+  Uint8List inside,
+  int n,
+  Float32List data,
+) {
+  const band = 8.0;
+  final scale = n / (1 + 2 * fluidPadding);
+  final best = Float32List(n * n)..fillRange(0, n * n, band);
+  for (final contour in contours) {
+    final m = contour.length;
+    for (var i = 0; i < m; i += 2) {
+      final j = i + 2 < m ? i + 2 : 0;
+      final ax = (contour[i] + fluidPadding) * scale;
+      final ay = (contour[i + 1] + fluidPadding) * scale;
+      final bx = (contour[j] + fluidPadding) * scale;
+      final by = (contour[j + 1] + fluidPadding) * scale;
+      final dx = bx - ax, dy = by - ay;
+      final lengthSquared = dx * dx + dy * dy;
+      final x0 = math.max(0, (math.min(ax, bx) - band - 0.5).floor());
+      final x1 = math.min(n - 1, (math.max(ax, bx) + band - 0.5).ceil());
+      final y0 = math.max(0, (math.min(ay, by) - band - 0.5).floor());
+      final y1 = math.min(n - 1, (math.max(ay, by) + band - 0.5).ceil());
+      for (var y = y0; y <= y1; y++) {
+        final py = y + 0.5;
+        final row = y * n;
+        for (var x = x0; x <= x1; x++) {
+          final px = x + 0.5;
+          var t = lengthSquared == 0
+              ? 0.0
+              : ((px - ax) * dx + (py - ay) * dy) / lengthSquared;
+          if (t < 0) {
+            t = 0;
+          } else if (t > 1) {
+            t = 1;
+          }
+          final ex = ax + dx * t - px, ey = ay + dy * t - py;
+          final distanceSquared = ex * ex + ey * ey;
+          final index = row + x;
+          if (distanceSquared < best[index] * best[index]) {
+            best[index] = math.sqrt(distanceSquared);
+          }
+        }
       }
-      k++;
-      v[k] = q;
-      z[k] = s;
-      z[k + 1] = inf;
-    }
-    k = 0;
-    for (var q = 0; q < n; q++) {
-      while (z[k + 1] < q) {
-        k++;
-      }
-      d[q] = (q - v[k]) * (q - v[k]) + f[v[k]];
     }
   }
+  final emPerPixel = (1 + 2 * fluidPadding) / n;
+  for (var i = 0; i < data.length; i++) {
+    final distance = best[i];
+    if (distance < band) {
+      data[i] = (inside[i] == 1 ? -distance : distance) * emPerPixel;
+    }
+  }
+}
 
+/// In-place exact squared Euclidean distance transform of [grid]
+/// (Felzenszwalb–Huttenlocher), columns then rows.
+void _edt2d(
+  Float32List grid,
+  int n,
+  Float32List f,
+  Float32List d,
+  Float32List z,
+  Int32List v,
+) {
   for (var x = 0; x < n; x++) {
-    for (var y = 0; y < n; y++) {
-      f[y] = grid[y * n + x];
+    for (var y = 0, i = x; y < n; y++, i += n) {
+      f[y] = grid[i];
     }
-    pass();
-    for (var y = 0; y < n; y++) {
-      grid[y * n + x] = d[y];
+    _edt1d(f, d, z, v, n);
+    for (var y = 0, i = x; y < n; y++, i += n) {
+      grid[i] = d[y];
     }
   }
   for (var y = 0; y < n; y++) {
+    final row = y * n;
     for (var x = 0; x < n; x++) {
-      f[x] = grid[y * n + x];
+      f[x] = grid[row + x];
     }
-    pass();
+    _edt1d(f, d, z, v, n);
     for (var x = 0; x < n; x++) {
-      grid[y * n + x] = d[x];
+      grid[row + x] = d[x];
     }
   }
-  return grid;
+}
+
+void _edt1d(Float32List f, Float32List d, Float32List z, Int32List v, int n) {
+  const inf = 1e20;
+  var k = 0;
+  v[0] = 0;
+  z[0] = -inf;
+  z[1] = inf;
+  for (var q = 1; q < n; q++) {
+    final fq = f[q] + q * q;
+    var vk = v[k];
+    var s = (fq - (f[vk] + vk * vk)) / (2 * (q - vk));
+    while (s <= z[k]) {
+      k--;
+      vk = v[k];
+      s = (fq - (f[vk] + vk * vk)) / (2 * (q - vk));
+    }
+    k++;
+    v[k] = q;
+    z[k] = s;
+    z[k + 1] = inf;
+  }
+  k = 0;
+  for (var q = 0; q < n; q++) {
+    while (z[k + 1] < q) {
+      k++;
+    }
+    final vk = v[k];
+    d[q] = (q - vk) * (q - vk) + f[vk];
+  }
 }
 
 typedef _FieldKey = (
@@ -351,7 +550,11 @@ final class FluidFieldStore implements FieldCacheHooks {
   final Queue<_Job> _urgent = Queue<_Job>();
   final Queue<_Job> _background = Queue<_Job>();
   var _scheduled = false;
-  var _running = false;
+  var _running = 0;
+
+  /// Builds in flight at once. Native platforms build in background isolates,
+  /// so a few can overlap; the web has no isolates and builds one per frame.
+  static const int _maxRunning = kIsWeb ? 1 : 3;
 
   static SizedLruCache<_FieldKey, FluidFieldHandle> _newCache(int maxBytes) =>
       SizedLruCache<_FieldKey, FluidFieldHandle>(
@@ -367,7 +570,7 @@ final class FluidFieldStore implements FieldCacheHooks {
   int get bytes => _cache.currentSizeBytes;
 
   /// Glyphs waiting to be built or building now.
-  int get pending => _urgent.length + _background.length + (_running ? 1 : 0);
+  int get pending => _urgent.length + _background.length + _running;
 
   @override
   void reset(int maxBytes) {
@@ -377,7 +580,7 @@ final class FluidFieldStore implements FieldCacheHooks {
     previous.clear();
     // A build owned by a finished zone (a completed test) must not block the
     // queue forever.
-    _running = false;
+    _running = 0;
     _scheduled = false;
     _schedule();
   }
@@ -427,49 +630,57 @@ final class FluidFieldStore implements FieldCacheHooks {
     }
   }
 
-  /// Builds one field per frame after the frame is drawn, so warming many
-  /// glyphs never blocks animation for long.
+  /// Starts builds after a frame is drawn, so warming many glyphs never
+  /// blocks animation for long.
   void _schedule() {
-    if (_scheduled || _running || (_urgent.isEmpty && _background.isEmpty)) {
+    if (_scheduled ||
+        _running >= _maxRunning ||
+        (_urgent.isEmpty && _background.isEmpty)) {
       return;
     }
     _scheduled = true;
     final binding = SchedulerBinding.instance;
     binding.addPostFrameCallback((_) {
       _scheduled = false;
-      if (_running) return;
-      final queue = _urgent.isNotEmpty ? _urgent : _background;
-      if (queue.isEmpty) return;
-      final (key, build) = queue.removeFirst();
-      final generation = _generation;
-      _running = true;
-      build()
-          .then(
-            (field) {
-              final waiters = _waiters.remove(key) ?? const [];
-              // Waiters take their references before the cache may decline
-              // the field, so it is never disposed while still wanted.
-              for (final waiter in waiters) {
-                waiter.complete(field.retain());
-              }
-              final own = field.retain();
-              if (generation != _generation ||
-                  !_cache.putSized(key, own, field.bytes)) {
-                own.release();
-              }
-            },
-            onError: (Object error, StackTrace stack) {
-              final waiters = _waiters.remove(key) ?? const [];
-              for (final waiter in waiters) {
-                waiter.completeError(error, stack);
-              }
-            },
-          )
-          .whenComplete(() {
-            _running = false;
-            _schedule();
-          });
+      while (_running < _maxRunning) {
+        final queue = _urgent.isNotEmpty ? _urgent : _background;
+        if (queue.isEmpty) return;
+        _start(queue.removeFirst());
+      }
     }, debugLabel: 'morphnext.fluidField');
     binding.ensureVisualUpdate();
+  }
+
+  void _start(_Job job) {
+    final (key, build) = job;
+    final generation = _generation;
+    _running++;
+    build()
+        .then(
+          (field) {
+            final waiters = _waiters.remove(key) ?? const [];
+            // Waiters take their references before the cache may decline
+            // the field, so it is never disposed while still wanted.
+            for (final waiter in waiters) {
+              waiter.complete(field.retain());
+            }
+            final own = field.retain();
+            if (generation != _generation ||
+                !_cache.putSized(key, own, field.bytes)) {
+              own.release();
+            }
+          },
+          onError: (Object error, StackTrace stack) {
+            final waiters = _waiters.remove(key) ?? const [];
+            for (final waiter in waiters) {
+              waiter.completeError(error, stack);
+            }
+          },
+        )
+        .whenComplete(() {
+          // A reset already forgot builds of earlier generations.
+          if (generation == _generation) _running--;
+          _schedule();
+        });
   }
 }

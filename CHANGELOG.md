@@ -8,9 +8,14 @@
 - Add the experimental fluid engine (`MorphEngine.fluid`, `FluidMorphEngine`):
   - Shapes flow instead of moving: shared parts stay put, new parts grow from
     the nearest ink. It uses one algorithm for every pair.
+  - When one glyph is a turned or moved copy of the other (add ↔ close,
+    arrows, chevrons), it turns or slides into place instead of flowing. An
+    interrupted turn continues or turns back from where it is.
   - Each icon is prepared once and frames are drawn with a fragment shader.
-    A finished transition settles on the target's vector outline, like the
-    contour engine, so settling never jumps and costs no shader at rest.
+    Preparation runs in background isolates on native platforms, so the UI
+    thread only uploads the result. A finished transition settles on the
+    target's vector outline, like the contour engine, so settling never jumps
+    and costs no shader at rest.
   - Looks are part of the engine value (`crisp`, `liquid`, `soft`, or custom
     `inflate`, `softness` and `shrink`) and can change mid-transition.
   - Interrupted transitions continue from the visible shape. Changing the

@@ -59,7 +59,7 @@ character, and you always choose one explicitly with `engine`.
 | Engine | How shapes change | Best for |
 | --- | --- | --- |
 | `MorphEngine.contour` (default) | Contours travel, rotate and scale into the target's contours. Vector-exact at any size. | Related shapes: an arrow turning around, play ↔ pause, check ↔ close. |
-| `MorphEngine.fluid` | Material flows: shared parts stay put, new parts grow from the nearest ink, removed parts recede into it. | State variants (on ↔ off, outlined ↔ filled, unlocked ↔ locked) and unrelated shapes. |
+| `MorphEngine.fluid` | Material flows: shared parts stay put, new parts grow from the nearest ink, removed parts recede into it. A glyph that is a turned or moved copy of the target (add ↔ close, arrows, chevrons) turns or slides into place instead. | State variants (on ↔ off, outlined ↔ filled, unlocked ↔ locked) and unrelated shapes. |
 
 ```dart
 AnimatedMorphIcon(

@@ -11,6 +11,7 @@ import '../rendering/morph_painter.dart';
 import '../widgets/morph_diagnostics.dart';
 import '../widgets/morph_icon_frame.dart';
 import 'fluid_field.dart';
+import 'fluid_motion.dart';
 
 ui.FragmentProgram? _loadedProgram;
 Object? _programError;
@@ -73,12 +74,13 @@ List<ui.FragmentShader> _syncShaders(
   return shaders;
 }
 
-/// Paints a weighted blend of up to three glyph fields.
+/// Paints a weighted blend of up to three glyph fields, each in its own pose.
 final class FluidPainter extends CustomPainter {
   FluidPainter({
     required this.shaders,
     required this.fields,
     required this.weights,
+    required this.poses,
     required this.bell,
     required this.animation,
     required this.engine,
@@ -94,6 +96,9 @@ final class FluidPainter extends CustomPainter {
   final List<ui.FragmentShader> shaders;
   final List<FluidFieldHandle> fields;
   final List<double> Function(double value) weights;
+
+  /// Pose of each field at a progress value (see [FluidRigid]).
+  final List<FluidRigid> Function(double value) poses;
   final double Function(double value) bell;
   final Animation<double> animation;
   final FluidMorphEngine engine;
@@ -106,6 +111,7 @@ final class FluidPainter extends CustomPainter {
     ui.FragmentShader shader,
     Size size,
     List<double> w,
+    List<FluidRigid> poses,
     double b,
     Color color,
   ) {
@@ -129,6 +135,16 @@ final class FluidPainter extends CustomPainter {
       ..setFloat(i++, color.b * a)
       ..setFloat(i++, a);
     for (var f = 0; f < 3; f++) {
+      final pose = poses[f < poses.length ? f : poses.length - 1];
+      shader
+        ..setFloat(i++, pose.cos)
+        ..setFloat(i++, -pose.sin)
+        ..setFloat(i++, pose.sin)
+        ..setFloat(i++, pose.cos)
+        ..setFloat(i++, pose.dx)
+        ..setFloat(i++, pose.dy);
+    }
+    for (var f = 0; f < 3; f++) {
       shader.setImageSampler(
         f,
         fields[f < fields.length ? f : fields.length - 1].image,
@@ -141,12 +157,15 @@ final class FluidPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final value = animation.value;
     final w = weights(value);
+    final p = poses(value);
     final b = bell(value);
-    // Shade only where ink can appear: the union of the glyphs' bounds plus
-    // room for inflation, softness, overshoot and anti-aliasing.
-    var ink = fields.first.field.bounds;
-    for (final handle in fields.skip(1)) {
-      ink = ink.expandToInclude(handle.field.bounds);
+    // Shade only where ink can appear: the union of the glyphs' bounds where
+    // their poses put them, plus room for inflation, softness, overshoot and
+    // anti-aliasing.
+    var ink = Rect.zero;
+    for (var f = 0; f < fields.length; f++) {
+      final bounds = p[f].inverse.transformBounds(fields[f].field.bounds);
+      ink = f == 0 ? bounds : ink.expandToInclude(bounds);
     }
     final margin = engine.inflate + engine.softness + 0.04 + 2 / size.width;
     final em = ink
@@ -168,7 +187,7 @@ final class FluidPainter extends CustomPainter {
     for (var s = 0; s < shadows.length; s++) {
       final shadow = shadows[s];
       final shader = shaders[s + 1];
-      _configure(shader, size, w, b, shadow.color);
+      _configure(shader, size, w, p, b, shadow.color);
       canvas
         ..save()
         ..translate(shadow.offset.dx, shadow.offset.dy);
@@ -187,7 +206,7 @@ final class FluidPainter extends CustomPainter {
       }
       canvas.restore();
     }
-    _configure(shaders.first, size, w, b, color);
+    _configure(shaders.first, size, w, p, b, color);
     canvas.drawRect(
       rect,
       Paint()
@@ -298,10 +317,19 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
   final List<ui.FragmentShader> _shaders = <ui.FragmentShader>[];
 
   // Visible shape = (1 - s) * Σ prefixWeights[i] * prefix[i] + s * target,
-  // where s is the spring progress toward [_target].
+  // where s is the spring progress toward [_target]. Each field is drawn in a
+  // pose: the prefix in [_prefixPoses], the target in the end of [_motion],
+  // and all of them carried back along [_motion] by the remaining progress.
   List<FluidFieldHandle> _prefix = const <FluidFieldHandle>[];
   List<double> _prefixWeights = const <double>[];
+  List<FluidRigid> _prefixPoses = const <FluidRigid>[];
   FluidFieldHandle? _target;
+
+  /// The turn or slide of the running transition, if its glyphs have one.
+  FluidMotion? _motion;
+
+  /// Pose of [_fromIcon] when the running transition started.
+  FluidRigid _fromPose = FluidRigid.identity;
   late IconData _settledIcon = widget.initialIcon ?? widget.icon;
   late IconData _fromIcon = _settledIcon;
   late IconData _targetIcon = _settledIcon;
@@ -406,7 +434,10 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
     _target?.release();
     _prefix = const <FluidFieldHandle>[];
     _prefixWeights = const <double>[];
+    _prefixPoses = const <FluidRigid>[];
     _target = null;
+    _motion = null;
+    _fromPose = FluidRigid.identity;
   }
 
   /// Fields built for another size, font or direction cannot blend with new
@@ -452,6 +483,19 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
     return <double>[for (final w in _prefixWeights) (1 - p) * w, p];
   }
 
+  /// Undoes the part of [_motion] not yet travelled at progress [p].
+  FluidRigid _remaining(double p) =>
+      _motion?.at(p).inverse ?? FluidRigid.identity;
+
+  List<FluidRigid> _poses(double s) {
+    final remaining = _remaining(_progress(s));
+    final end = _motion?.at(1) ?? FluidRigid.identity;
+    return <FluidRigid>[
+      for (final pose in _prefixPoses) pose.after(remaining),
+      end.after(remaining),
+    ];
+  }
+
   Future<void> _retarget(IconData icon, {bool restart = false}) async {
     if (_bundle == null) return;
     if (_disableAnimations || !_validSpring(widget.spring)) {
@@ -473,7 +517,17 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
         : _settledIcon;
     final previousPrefix = _prefix;
     final previousWeights = _weights(s);
+    final previousPoses = _poses(s);
     final previousTarget = _target;
+    // Where the glyph on screen is turned or moved to right now.
+    final visibleIsTarget = inTransition && _progress(s) >= 0.5;
+    var visiblePose = FluidRigid.identity;
+    if (inTransition && !_failed && previousTarget != null) {
+      final start = visibleIsTarget
+          ? _motion?.at(1) ?? FluidRigid.identity
+          : _fromPose;
+      visiblePose = start.after(_remaining(_progress(s)));
+    }
     final continues =
         inTransition &&
         !restart &&
@@ -495,10 +549,12 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
       await fluidProgram();
       late List<FluidFieldHandle> prefix;
       late List<double> weights;
+      late List<FluidRigid> poses;
       if (!continues) {
         // Start from the glyph on screen.
         prefix = <FluidFieldHandle>[await _acquire(visible)];
         weights = const <double>[1];
+        poses = <FluidRigid>[visiblePose];
       } else if (previousPrefix.length == 1) {
         // First interruption: keep both fields; the shader mixes three.
         final p = _progress(s);
@@ -507,19 +563,38 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
           previousTarget.field.retain(),
         ];
         weights = <double>[1 - p, p];
+        poses = previousPoses;
       } else {
         // Interrupted again before settling: bake the visible mix once.
         prefix = <FluidFieldHandle>[
-          await blendFluidFields(<FluidField>[
-            for (final handle in previousPrefix) handle.field,
-            previousTarget.field,
-          ], previousWeights),
+          await blendFluidFields(
+            <FluidField>[
+              for (final handle in previousPrefix) handle.field,
+              previousTarget.field,
+            ],
+            previousWeights,
+            previousPoses,
+          ),
         ];
         weights = const <double>[1];
+        poses = <FluidRigid>[FluidRigid.identity];
       }
       acquired.addAll(prefix);
       final next = await _acquire(icon);
       acquired.add(next);
+      // The turn or slide, if any, that carries the glyph on screen onto the
+      // new one; the visible mix is closest to that glyph.
+      final FluidField source;
+      if (!continues) {
+        source = prefix.first.field;
+      } else if (visibleIsTarget) {
+        source = previousTarget.field;
+      } else {
+        final handle = await _acquire(visible);
+        acquired.add(handle);
+        source = handle.field;
+      }
+      final motion = fluidMotion(source, visiblePose, next.field);
       if (!mounted || request != _request) {
         releaseAcquired();
         return;
@@ -528,6 +603,9 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
         _releaseFields();
         _prefix = prefix;
         _prefixWeights = weights;
+        _prefixPoses = poses;
+        _motion = motion;
+        _fromPose = visiblePose;
         _target = next;
         _bellCarry = bell;
         _failed = false;
@@ -596,6 +674,7 @@ final class _FluidAnimatedIconState extends State<FluidAnimatedIcon>
             shaders: shaders,
             fields: <FluidFieldHandle>[..._prefix, target],
             weights: _weights,
+            poses: _poses,
             bell: _bell,
             animation: _controller,
             engine: widget.engine,
@@ -659,6 +738,7 @@ final class FluidControlledIcon extends StatefulWidget {
 final class _FluidControlledIconState extends State<FluidControlledIcon> {
   final List<ui.FragmentShader> _shaders = <ui.FragmentShader>[];
   List<FluidFieldHandle>? _fields;
+  FluidMotion? _motion;
   AssetBundle? _bundle;
   var _devicePixelRatio = 1.0;
   var _request = 0;
@@ -734,6 +814,7 @@ final class _FluidControlledIconState extends State<FluidControlledIcon> {
       handle.release();
     }
     _fields = null;
+    _motion = null;
   }
 
   void _load() {
@@ -765,7 +846,15 @@ final class _FluidControlledIconState extends State<FluidControlledIcon> {
           }
           return;
         }
-        setState(() => _fields = fields);
+        final motion = fluidMotion(
+          fields[0].field,
+          FluidRigid.identity,
+          fields[1].field,
+        );
+        setState(() {
+          _fields = fields;
+          _motion = motion;
+        });
       },
       onError: (Object error, StackTrace stack) {
         // Release whichever field did arrive.
@@ -816,6 +905,15 @@ final class _FluidControlledIconState extends State<FluidControlledIcon> {
             weights: (value) {
               final p = clampMorphProgress(value);
               return <double>[1 - p, p];
+            },
+            poses: (value) {
+              final motion = _motion;
+              if (motion == null) {
+                return <FluidRigid>[FluidRigid.identity, FluidRigid.identity];
+              }
+              final p = clampMorphProgress(value);
+              final remaining = motion.at(p).inverse;
+              return <FluidRigid>[remaining, motion.at(1).after(remaining)];
             },
             bell: (value) {
               final p = clampMorphProgress(value);
