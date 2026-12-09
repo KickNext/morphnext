@@ -141,7 +141,17 @@ final hi = MorphOutline.combine([
 ])!;
 ```
 
-Nothing is cached, so keep the fonts, glyphs, and plans you reuse. This API is
+To trace an outline without building a morph plan, use `outline.toPath()`.
+It returns a fresh Flutter `Path` with closed contours and non-zero fill;
+`computeMetrics()` and `extractPath()` let you reveal each contour along its
+length. For the geometry itself, `outline.contours` exposes immutable start
+points and ordered cubic Bézier segments. These are the exact curves, not
+sampled morph polygons. A glyph uses ems, x right and y down from the pen
+position on the baseline; placed and combined outlines retain their own
+coordinates. The last segment of each contour ends at its start.
+
+
+Keep the fonts, glyphs, and plans you reuse rather than rebuilding them. This API is
 experimental and may change in a minor release before 1.0.
 [morphtext](https://pub.dev/packages/morphtext) builds text morphing on it.
 
