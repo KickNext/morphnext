@@ -6,7 +6,13 @@ export 'package:flutter/physics.dart' show SpringDescription;
 export 'src/cache/morph_cache.dart' show MorphCache;
 export 'src/morph_fallback_details.dart' show MorphFallbackDetails;
 export 'src/morph_glyph.dart'
-    show MorphFont, MorphGlyph, MorphOutline, MorphOutlinePlan;
+    show
+        MorphFont,
+        MorphGlyph,
+        MorphOutline,
+        MorphOutlinePlan,
+        MorphContour,
+        MorphCubicSegment;
 export 'src/morph_spring.dart' show MorphSprings;
 export 'src/precache_morph.dart' show precacheMorph;
 export 'src/morph_engine.dart'

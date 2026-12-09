@@ -1,5 +1,5 @@
 import 'dart:typed_data';
-import 'dart:ui' show Offset, Rect;
+import 'dart:ui' show Offset, Path, PathFillType, Rect;
 
 import 'font/open_type_font.dart';
 import 'geometry/morph_plan.dart';
@@ -176,6 +176,34 @@ final class MorphOutline {
   /// How many closed contours the outline has.
   int get contourCount => _shape.contours.length;
 
+  /// Exact closed curves, in this outline's coordinates.
+  ///
+  /// The lists are immutable. Contour order and sampling by the morph
+  /// planner are not part of this API.
+  late final List<MorphContour> contours = List.unmodifiable([
+    for (final contour in _shape.exactContours!) MorphContour._from(contour),
+  ]);
+
+  /// Builds a fresh path from the exact curves using non-zero fill.
+  Path toPath() {
+    final path = Path()..fillType = PathFillType.nonZero;
+    for (final contour in contours) {
+      path.moveTo(contour.start.dx, contour.start.dy);
+      for (final segment in contour.segments) {
+        path.cubicTo(
+          segment.control1.dx,
+          segment.control1.dy,
+          segment.control2.dx,
+          segment.control2.dy,
+          segment.end.dx,
+          segment.end.dy,
+        );
+      }
+      path.close();
+    }
+    return path;
+  }
+
   /// The smallest rectangle that contains the sampled outline.
   Rect get bounds {
     var left = double.infinity;
@@ -195,6 +223,45 @@ final class MorphOutline {
     }
     return Rect.fromLTRB(left, top, right, bottom);
   }
+}
+
+/// A closed contour made of ordered cubic Bezier segments.
+final class MorphContour {
+  MorphContour._(this.start, List<MorphCubicSegment> segments)
+    : segments = List.unmodifiable(segments);
+
+  factory MorphContour._from(CubicContour contour) {
+    final points = contour.points;
+    return MorphContour._(Offset(points[0], points[1]), [
+      for (var i = 2; i < points.length; i += 6)
+        MorphCubicSegment._(
+          Offset(points[i], points[i + 1]),
+          Offset(points[i + 2], points[i + 3]),
+          Offset(points[i + 4], points[i + 5]),
+        ),
+    ]);
+  }
+
+  /// Start of this contour in the outline's coordinates.
+  final Offset start;
+
+  /// Segments in traversal order; the last ends at [start].
+  final List<MorphCubicSegment> segments;
+}
+
+/// One cubic Bezier segment. Its start is the previous segment's end or
+/// the start of the contour.
+final class MorphCubicSegment {
+  const MorphCubicSegment._(this.control1, this.control2, this.end);
+
+  /// First control point.
+  final Offset control1;
+
+  /// Second control point.
+  final Offset control2;
+
+  /// End point.
+  final Offset end;
 }
 
 /// One glyph's outline and metrics, from [MorphFont.glyph].
